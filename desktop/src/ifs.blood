@@ -1,0 +1,281 @@
+/// Attractor definitions and sampling for the desktop renderer.
+///
+/// This mirrors `src/garden_ifs.blood`. The terminal and window programs live in
+/// separate packages so the terminal package does not need native UI libraries.
+namespace desktop.ifs
+
+@derive(Copy, Eq)
+pub enum Shape { Fern, Sierpinski }
+
+/// An affine map: `x' = xx*x + xy*y + dx` and `y' = yx*x + yy*y + dy`.
+@derive(Copy)
+pub struct Affine {
+    pub xx: f64,
+    pub xy: f64,
+    pub yx: f64,
+    pub yy: f64,
+    pub dx: f64,
+    pub dy: f64,
+    pub weight: u64,
+}
+
+@derive(Copy)
+pub struct Bounds {
+    pub min_x: f64,
+    pub max_x: f64,
+    pub min_y: f64,
+    pub max_y: f64,
+}
+
+@derive(Copy, Eq)
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+@derive(Copy, Eq)
+pub struct Palette {
+    pub dark: Rgb,
+    pub light: Rgb,
+}
+
+/// The heat of every cell in a rectangular sampling grid.
+pub struct Density {
+    pub width: u64,
+    pub height: u64,
+    pub heat: Vec<u32>,
+    pub peak: u32,
+}
+
+@derive(Copy)
+priv struct Point {
+    x: f64,
+    y: f64,
+}
+
+/// The Barnsley fern is an organic shape built from four stacked maps.
+priv const FERN_MAPS: [Affine; 4] = [
+    Affine { xx: 0.00, xy: 0.00, yx: 0.00, yy: 0.16, dx: 0.0, dy: 0.00, weight: 1 },
+    Affine { xx: 0.85, xy: 0.04, yx: -0.04, yy: 0.85, dx: 0.0, dy: 1.60, weight: 85 },
+    Affine { xx: 0.20, xy: -0.26, yx: 0.23, yy: 0.22, dx: 0.0, dy: 1.60, weight: 7 },
+    Affine { xx: -0.15, xy: 0.28, yx: 0.26, yy: 0.24, dx: 0.0, dy: 0.44, weight: 7 },
+]
+
+/// The Sierpinski triangle keeps three copies of itself, each at half scale.
+priv const SIERPINSKI_MAPS: [Affine; 3] = [
+    Affine { xx: 0.5, xy: 0.0, yx: 0.0, yy: 0.5, dx: 0.0, dy: 0.0, weight: 1 },
+    Affine { xx: 0.5, xy: 0.0, yx: 0.0, yy: 0.5, dx: 0.5, dy: 0.0, weight: 1 },
+    Affine { xx: 0.5, xy: 0.0, yx: 0.0, yy: 0.5, dx: 0.25, dy: 0.4330127018922193, weight: 1 },
+]
+
+priv const FERN_BOUNDS: Bounds = Bounds {
+    min_x: -2.4,
+    max_x: 2.9,
+    min_y: -0.2,
+    max_y: 10.2,
+}
+
+priv const SIERPINSKI_BOUNDS: Bounds = Bounds {
+    min_x: -0.05,
+    max_x: 1.05,
+    min_y: -0.04,
+    max_y: 0.93,
+}
+
+priv const FERN_PALETTES: [Palette; 4] = [
+    Palette {
+        dark: Rgb { r: 74, g: 42, b: 16 },
+        light: Rgb { r: 255, g: 210, b: 122 },
+    },
+    Palette {
+        dark: Rgb { r: 14, g: 59, b: 67 },
+        light: Rgb { r: 167, g: 243, b: 232 },
+    },
+    Palette {
+        dark: Rgb { r: 42, g: 29, b: 77 },
+        light: Rgb { r: 217, g: 184, b: 255 },
+    },
+    Palette {
+        dark: Rgb { r: 26, g: 77, b: 51 },
+        light: Rgb { r: 214, g: 255, b: 163 },
+    },
+]
+
+priv const SIERPINSKI_PALETTES: [Palette; 4] = [
+    Palette {
+        dark: Rgb { r: 11, g: 46, b: 79 },
+        light: Rgb { r: 127, g: 227, b: 255 },
+    },
+    Palette {
+        dark: Rgb { r: 62, g: 18, b: 56 },
+        light: Rgb { r: 255, g: 179, b: 218 },
+    },
+    Palette {
+        dark: Rgb { r: 16, g: 21, b: 31 },
+        light: Rgb { r: 199, g: 212, b: 232 },
+    },
+    Palette {
+        dark: Rgb { r: 54, g: 37, b: 123 },
+        light: Rgb { r: 255, g: 200, b: 128 },
+    },
+]
+
+priv const SETTLE: u64 = 24
+
+pub fn shape_maps(shape: Shape) -> Vec<Affine> {
+    let maps: Vec<Affine> = match shape {
+        .Fern => [
+            FERN_MAPS[0],
+            FERN_MAPS[1],
+            FERN_MAPS[2],
+            FERN_MAPS[3],
+        ],
+        .Sierpinski => [
+            SIERPINSKI_MAPS[0],
+            SIERPINSKI_MAPS[1],
+            SIERPINSKI_MAPS[2],
+        ],
+    }
+    maps
+}
+
+pub fn shape_bounds(shape: Shape) -> Bounds {
+    match shape {
+        .Fern => FERN_BOUNDS,
+        .Sierpinski => SIERPINSKI_BOUNDS,
+    }
+}
+
+/// Default dimensions for the terminal renderer, in character cells.
+pub fn shape_terminal_size(shape: Shape) -> (u64, u64) {
+    match shape {
+        .Fern => (48, 34),
+        .Sierpinski => (56, 24),
+    }
+}
+
+/// The seed selects the palette. The current base palette stays at slot 3 so
+/// the default seed 7 keeps the colors the terminal program started with.
+pub fn palette_for(shape: Shape, seed: u64) -> Palette {
+    match shape {
+        .Fern => FERN_PALETTES[seed % 4],
+        .Sierpinski => SIERPINSKI_PALETTES[seed % 4],
+    }
+}
+
+pub fn total_weight(maps: [Affine]) -> u64 {
+    let total = 0
+    for transform in maps {
+        total += transform.weight
+    }
+    total
+}
+
+/// Choose one map by weight and apply it to the current point.
+priv fn advance(current: Point, maps: [Affine], mut rng: std.rand.Rng, total: u64) -> Point {
+    let roll = rng.below(total)
+    let cumulative = 0
+    for transform in maps {
+        cumulative += transform.weight
+        if roll < cumulative {
+            return Point {
+                x: transform.xx * current.x + transform.xy * current.y + transform.dx,
+                y: transform.yx * current.x + transform.yy * current.y + transform.dy,
+            }
+        }
+    }
+    current
+}
+
+/// Expand the smaller axis so the world fits the grid without distortion.
+priv fn fit(bounds: Bounds, width: u64, height: u64) -> Bounds {
+    let target_aspect = width.to_f64() / height.to_f64()
+    let world_width = bounds.max_x - bounds.min_x
+    let world_height = bounds.max_y - bounds.min_y
+    if world_width / world_height < target_aspect {
+        let extra = (world_height * target_aspect - world_width) / 2.0
+        Bounds {
+            min_x: bounds.min_x - extra,
+            max_x: bounds.max_x + extra,
+            min_y: bounds.min_y,
+            max_y: bounds.max_y,
+        }
+    } else {
+        let extra = (world_width / target_aspect - world_height) / 2.0
+        Bounds {
+            min_x: bounds.min_x,
+            max_x: bounds.max_x,
+            min_y: bounds.min_y - extra,
+            max_y: bounds.max_y + extra,
+        }
+    }
+}
+
+priv fn Density.plot(mut density: Density, point: Point, view: Bounds) {
+    let unit_x = (point.x - view.min_x) / (view.max_x - view.min_x)
+    let unit_y = (view.max_y - point.y) / (view.max_y - view.min_y)
+    if unit_x < 0.0 || unit_x >= 1.0 || unit_y < 0.0 || unit_y >= 1.0 {
+        return
+    }
+    let dot_x = (unit_x * density.width.to_f64()).to_u64()
+    let dot_y = (unit_y * density.height.to_f64()).to_u64()
+    if dot_x >= density.width || dot_y >= density.height {
+        return
+    }
+    density.heat[dot_y * density.width + dot_x] += 1
+}
+
+/// Run the chaos game into a grid of the requested size.
+pub fn density(shape: Shape, seed: u64, points: u64, width: u64, height: u64) -> Density
+    requires width > 0 && height > 0 {
+    let maps = shape_maps(shape)
+    let total = total_weight(maps)
+    let view = fit(shape_bounds(shape), width, height)
+    let grid = Density {
+        width,
+        height,
+        heat: Vec.filled<u32>(width * height, 0),
+        peak: 0,
+    }
+    let rng = std.rand.seeded(seed)
+    let point = Point { x: 0.0, y: 0.0 }
+    for _ in 0..SETTLE {
+        point = advance(point, maps, mut rng, total)
+    }
+    for _ in 0..points {
+        point = advance(point, maps, mut rng, total)
+        grid.plot(point, view)
+    }
+    let peak: u32 = 0
+    for i in 0..grid.heat.len() {
+        if grid.heat[i] > peak {
+            peak = grid.heat[i]
+        }
+    }
+    grid.peak = peak
+    grid
+}
+
+fn mix_channel(dark: u8, light: u8, amount: f64) -> u8 {
+    let spread = light.to_f64() - dark.to_f64()
+    (dark.to_f64() + spread * amount).to_u8()
+}
+
+fn Palette.mix(palette: Palette, amount: f64) -> Rgb {
+    Rgb {
+        r: mix_channel(palette.dark.r, palette.light.r, amount),
+        g: mix_channel(palette.dark.g, palette.light.g, amount),
+        b: mix_channel(palette.dark.b, palette.light.b, amount),
+    }
+}
+
+/// Map a cell's heat onto a palette endpoint. Empty cells use the dark end.
+pub fn color_for(palette: Palette, heat: u32, peak: u32) -> Rgb {
+    let amount = if peak == 0 {
+        0.0
+    } else {
+        std.f64.sqrt(heat.to_f64() / peak.to_f64())
+    }
+    palette.mix(amount)
+}

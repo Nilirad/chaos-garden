@@ -1,0 +1,118 @@
+namespace garden
+
+priv fn sample_art(color: bool) -> Art {
+    Art {
+        shape: .Fern,
+        seed: 7,
+        points: 2000,
+        cols: 24,
+        rows: 8,
+        color,
+    }
+}
+
+test "shape names select the two attractors" {
+    assert shape_named("fern")? == garden.ifs.Shape.Fern
+    assert shape_named("sierpinski")? == garden.ifs.Shape.Sierpinski
+}
+
+test "unknown shape names are reported" {
+    let caught = try {
+        let _ = shape_named("lotus")?
+        false
+    } catch {
+        UnknownShape { name } => name == "lotus",
+    }
+    assert caught
+}
+
+test "preset weights add up" {
+    let fern = shape_named("fern")?
+    let sierpinski = shape_named("sierpinski")?
+    assert garden.ifs.shape_maps(fern).len() == 4
+    assert garden.ifs.total_weight(garden.ifs.shape_maps(fern)) == 100
+    assert garden.ifs.shape_maps(sierpinski).len() == 3
+    assert garden.ifs.total_weight(garden.ifs.shape_maps(sierpinski)) == 3
+}
+
+test "braille encoding covers empty, corner, and full cells" {
+    assert braille(0) == " "
+    assert braille(0x01) == std.text.from_scalar(0x2801)
+    assert braille(0xFF) == std.text.from_scalar(0x28FF)
+}
+
+test "a render is deterministic and has exact dimensions" {
+    let art = sample_art(false)
+    let first = render(art)
+    let second = render(art)
+    assert first == second
+    assert std.text.count(first, "\n") == art.rows
+    assert std.text.char_count(first) == art.rows * (art.cols + 1)
+}
+
+test "color can be switched on and off" {
+    let plain = render(sample_art(false))
+    let colored = render(sample_art(true))
+    let escape = std.text.from_scalar(27)
+    assert !plain.contains(escape)
+    assert colored.contains(escape)
+}
+
+test "sizes fall back to shape defaults and clamp to limits" {
+    let fern = shape_named("fern")?
+    let sizes = garden.ifs.shape_terminal_size(fern)
+    assert sizes.0 == 48 && sizes.1 == 34
+    assert extent(0, sizes.0, MIN_COLS, MAX_COLS) == 48
+    assert extent(1, sizes.0, MIN_COLS, MAX_COLS) == MIN_COLS
+    assert extent(MAX_COLS + 1, sizes.0, MIN_COLS, MAX_COLS) == MAX_COLS
+}
+
+test "seeds select a palette without changing the shape" {
+    let fern_base = garden.ifs.palette_for(.Fern, 7)
+    let fern_next = garden.ifs.palette_for(.Fern, 8)
+    let triangle_base = garden.ifs.palette_for(.Sierpinski, 7)
+    assert fern_base.dark == garden.ifs.Rgb { r: 26, g: 77, b: 51 }
+    assert fern_base.light == garden.ifs.Rgb { r: 214, g: 255, b: 163 }
+    assert triangle_base.dark == garden.ifs.Rgb { r: 54, g: 37, b: 123 }
+    assert fern_base != fern_next
+    assert garden.ifs.palette_for(.Fern, 7) == fern_base
+}
+
+test "density sampling is deterministic" {
+    let first = garden.ifs.density(.Fern, 7, 2000, 32, 32)
+    let second = garden.ifs.density(.Fern, 7, 2000, 32, 32)
+    assert first.width == 32 && first.height == 32
+    assert first.heat.len() == 1024
+    assert first.peak > 0
+    assert first.heat == second.heat && first.peak == second.peak
+    let total: u32 = 0
+    for hits in first.heat {
+        total += hits
+    }
+    assert total > 0
+}
+
+test "command line defaults and explicit options parse" {
+    let no_args: Vec<str> = []
+    let defaults = cli.parse<Garden>(no_args)?
+    assert defaults.shape == "fern"
+    assert defaults.seed == 7
+    assert defaults.points == 200000
+    assert defaults.width == 0 && defaults.height == 0
+    assert !defaults.mono
+
+    let args: Vec<str> = [
+        "--shape", "sierpinski",
+        "--seed", "11",
+        "--points", "900",
+        "--width", "30",
+        "--height", "12",
+        "--mono",
+    ]
+    let options = cli.parse<Garden>(args)?
+    assert options.shape == "sierpinski"
+    assert options.seed == 11
+    assert options.points == 900
+    assert options.width == 30 && options.height == 12
+    assert options.mono
+}

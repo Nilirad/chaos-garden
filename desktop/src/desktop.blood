@@ -1,0 +1,341 @@
+/// The native Chaos Garden window: the attractor, grown into a GPU triangle mesh
+/// and controlled with Blood's UI widgets.
+namespace desktop
+
+priv const WINDOW_W: f32 = 1120.0
+priv const WINDOW_H: f32 = 760.0
+priv const ROOT_PAD: f32 = 24.0
+priv const GAP: f32 = 20.0
+priv const SIDEBAR_W: f32 = 300.0
+priv const STAGE_INSET: f32 = 28.0
+priv const MIN_POINTS: u64 = 40_000
+priv const MAX_POINTS: u64 = 400_000
+priv const POINT_STEP: u64 = 20_000
+
+priv enum Msg {
+    SetShape { index: u64 }
+    SeedEdited { value: str }
+    NewSeed
+    SetPoints { value: u64 }
+}
+
+priv struct App {
+    shape: desktop.ifs.Shape
+    seed: u64
+    seed_text: str
+    seed_error: bool
+    points: u64
+    grid: desktop.ifs.Density
+}
+
+priv fn grid_size(shape: desktop.ifs.Shape) -> (u64, u64) {
+    match shape {
+        .Fern => (144, 288),
+        .Sierpinski => (256, 226),
+    }
+}
+
+priv fn sample(shape: desktop.ifs.Shape, seed: u64, points: u64) -> desktop.ifs.Density {
+    let sizes = grid_size(shape)
+    desktop.ifs.density(shape, seed, points, sizes.0, sizes.1)
+}
+
+priv fn initial_app() -> App {
+    let shape: desktop.ifs.Shape = .Fern
+    let seed: u64 = 7
+    let points: u64 = 200_000
+    App {
+        shape,
+        seed,
+        seed_text: "7",
+        seed_error: false,
+        points,
+        grid: sample(shape, seed, points),
+    }
+}
+
+priv fn App.rebuild(mut app: App) {
+    app.grid = sample(app.shape, app.seed, app.points)
+}
+
+priv fn parse_seed(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+priv fn ui_color(color: desktop.ifs.Rgb) -> ui.Color {
+    ui.Color.srgb(color.r, color.g, color.b, 1.0)
+}
+
+priv fn shape_name(shape: desktop.ifs.Shape) -> str {
+    match shape {
+        .Fern => "Barnsley fern",
+        .Sierpinski => "Sierpinski triangle",
+    }
+}
+
+/// Fit the grid into the stage without changing its aspect ratio.
+priv fn stage_fit(grid_w: u64, grid_h: u64, stage_w: f32, stage_h: f32) -> (f32, f32, f32) {
+    let inner_w = std.f32.max(stage_w - STAGE_INSET * 2.0, 1.0)
+    let inner_h = std.f32.max(stage_h - STAGE_INSET * 2.0, 1.0)
+    let scale = std.f32.min(inner_w / grid_w.to_f32(), inner_h / grid_h.to_f32())
+    let origin_x = (stage_w - grid_w.to_f32() * scale) / 2.0
+    let origin_y = (stage_h - grid_h.to_f32() * scale) / 2.0
+    (origin_x, origin_y, scale)
+}
+
+/// The heat grid becomes a field of tiny colored quads. The mesh uses the stage's own
+/// coordinates and leaves empty cells transparent.
+priv fn mesh_for(
+    grid: desktop.ifs.Density,
+    palette: desktop.ifs.Palette,
+    stage_w: f32,
+    stage_h: f32,
+) -> Vec<ui.engine.TriInst> {
+    let (origin_x, origin_y, scale) = stage_fit(grid.width, grid.height, stage_w, stage_h)
+    let mesh: Vec<ui.engine.TriInst> = []
+    for row in 0..grid.height {
+        let y0 = origin_y + row.to_f32() * scale
+        let y1 = y0 + scale
+        for col in 0..grid.width {
+            let heat = grid.heat[row * grid.width + col]
+            if heat > 0 {
+                let ink = ui_color(desktop.ifs.color_for(palette, heat, grid.peak))
+                let x0 = origin_x + col.to_f32() * scale
+                let x1 = x0 + scale
+                mesh.push(ui.engine.tri_solid(x0, y0, x1, y0, x1, y1, ink, 1.0, ui.engine.NO_CLIP, 0u32))
+                mesh.push(ui.engine.tri_solid(x0, y0, x1, y1, x0, y1, ink, 1.0, ui.engine.NO_CLIP, 0u32))
+            }
+        }
+    }
+    mesh
+}
+
+priv fn draw(app: App, mut v: ui.View<Msg>) {
+    let theme = ui.Theme.dark()
+    let palette = desktop.ifs.palette_for(app.shape, app.seed)
+    let backdrop_from = ui.Color.mix_srgb(theme.bg, ui_color(palette.dark), 0.05)
+    let backdrop_to = ui.Color.mix_srgb(theme.bg, ui_color(palette.dark), 0.22)
+    let stage_w = std.f32.max(v.width() - ROOT_PAD * 2.0 - SIDEBAR_W - GAP, 1.0)
+    let stage_h = std.f32.max(v.height() - ROOT_PAD * 2.0, 1.0)
+    let mesh = mesh_for(app.grid, palette, stage_w, stage_h)
+
+    let root_style = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(ROOT_PAD) })
+    let sidebar_style = v.style(ui.Style {
+        bg: .Some(theme.surface)
+        border_w: 1.0
+        border: .Some(theme.border)
+        radius: 18.0
+        pad: ui.Insets.all(22.0)
+        shadow_blur: 22.0
+        shadow_dy: 10.0
+        shadow_alpha: 0.28
+    })
+    let stage_style = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: backdrop_from, to: backdrop_to, vertical: true })
+        border_w: 1.0
+        border: .Some(theme.border)
+        radius: 18.0
+        clip_children: true
+        shadow_blur: 24.0
+        shadow_dy: 10.0
+        shadow_alpha: 0.28
+    })
+    let title_style = v.style(ui.Style {
+        font: ui.Font.sized(29.0, ui.FACE_SEMIBOLD)
+        color: .Some(theme.text)
+    })
+    let subtitle_style = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(theme.muted)
+    })
+    let section_style = v.style(ui.Style {
+        font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD)
+        color: .Some(theme.muted)
+    })
+    let small_style = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+        color: .Some(theme.muted)
+    })
+    let count_style = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_MONO)
+        color: .Some(theme.muted)
+    })
+    let error_style = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+        color: .Some(ui.Color.srgb(248, 113, 113, 1.0))
+    })
+    let field_style = v.style(ui.Style {
+        bg: .Some(theme.bg)
+        border_w: 1.0
+        border: .Some(theme.border)
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 9.0)
+        color: .Some(theme.text)
+    })
+    let swatch_dark = v.style(ui.Style {
+        bg: .Some(ui_color(palette.dark))
+        border_w: 1.0
+        border: .Some(theme.border)
+        radius: 13.0
+        corners: .Circle
+    })
+    let swatch_light = v.style(ui.Style {
+        bg: .Some(ui_color(palette.light))
+        border_w: 1.0
+        border: .Some(theme.border)
+        radius: 13.0
+        corners: .Circle
+    })
+
+    v.row("root", ui.Box { w: .Fill, h: .Fill, gap: GAP, style: root_style }, |mut v| {
+        v.key(ui.KeyIn.Char { ch: 49u32 }, ui.Mods {}, .SetShape { index: 0 })
+        v.key(ui.KeyIn.Char { ch: 50u32 }, ui.Mods {}, .SetShape { index: 1 })
+        v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods {}, .NewSeed)
+
+        v.scroll("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, style: sidebar_style }, |mut v| {
+            v.col("sidebar-inner", ui.Box { gap: 18.0, h: .Hug }, |mut v| {
+                v.col("heading", ui.Box { gap: 3.0, h: .Hug }, |mut v| {
+                    v.text("title", "Chaos Garden", title_style)
+                    v.describe_heading()
+                    v.text("subtitle", "A point, a few affine maps, and a little patience.", subtitle_style)
+                })
+
+                v.col("attractor", ui.Box { gap: 8.0, h: .Hug }, |mut v| {
+                    v.text("label", "ATTRACTOR", section_style)
+                    ui.kit.segments(
+                        mut v,
+                        "mode",
+                        ["Fern", "Sierpinski"],
+                        if app.shape is .Fern { 0u64 } else { 1u64 },
+                        248.0,
+                        .Dark,
+                        |index| .SetShape { index },
+                    )
+                })
+
+                v.col("seed", ui.Box { gap: 8.0, h: .Hug }, |mut v| {
+                    v.text("label", "SEED", section_style)
+                    v.row("seed-row", ui.Box { gap: 8.0, h: .Hug, align: .Center }, |mut v| {
+                        v.field(
+                            "seed",
+                            "Seed",
+                            app.seed_text,
+                            ui.FieldSpec {
+                                w: .Fill,
+                                h: .Fixed { pt: 40.0 },
+                                style: field_style,
+                            },
+                            |move text| .SeedEdited { value: move text },
+                        )
+                        ui.kit.button(
+                            mut v,
+                            "new-seed",
+                            "New seed",
+                            ui.kit.ButtonStyle { kind: .Secondary, size: .Lg },
+                            .Dark,
+                            Msg.NewSeed,
+                        )
+                    })
+                    if app.seed_error {
+                        v.text("error", "Enter a whole number", error_style)
+                    } else {
+                        v.text("seed-note", "walk and palette", small_style)
+                    }
+                })
+
+                v.col("detail", ui.Box { gap: 6.0, h: .Hug }, |mut v| {
+                    v.row("detail-head", ui.Box { gap: 8.0, h: .Hug, align: .Center }, |mut v| {
+                        v.text("label", "DETAIL", section_style)
+                        v.space()
+                        v.text("value", "${app.points} points", count_style)
+                    })
+                    ui.kit.slider(
+                        mut v,
+                        "points",
+                        "Points",
+                        app.points.to_f32(),
+                        ui.kit.SliderSpec {
+                            min: MIN_POINTS.to_f32(),
+                            max: MAX_POINTS.to_f32(),
+                            step: POINT_STEP.to_f32(),
+                            width: 236.0,
+                        },
+                        .Dark,
+                        |value| .SetPoints { value: value.to_u64() },
+                    )
+                })
+
+                v.col("palette", ui.Box { gap: 8.0, h: .Hug }, |mut v| {
+                    v.text("label", "PALETTE", section_style)
+                    v.row("swatches", ui.Box { gap: 8.0, h: .Hug, align: .Center }, |mut v| {
+                        v.rect("dark", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, style: swatch_dark })
+                        v.rect("light", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, style: swatch_light })
+                        v.text("note", "selected by seed", small_style)
+                    })
+                })
+
+                v.col("hints", ui.Box { gap: 3.0, h: .Hug }, |mut v| {
+                    v.text("shape-keys", "1  Fern      2  Sierpinski", small_style)
+                    v.text("seed-key", "R  New seed", small_style)
+                })
+            })
+        })
+
+        v.stack("stage", ui.Box { w: .Fill, h: .Fill, style: stage_style }, |mut v| {
+            v.tris(mesh)
+        })
+        v.describe_image("${shape_name(app.shape)}, seed ${app.seed}, ${app.points} points")
+    })
+}
+
+priv fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .SetShape { index } => {
+            app.shape = if index == 0u64 { .Fern } else { .Sierpinski }
+            app.rebuild()
+        }
+        .SeedEdited { value } => {
+            app.seed_text = value
+            match parse_seed(app.seed_text) {
+                .Some(seed) => {
+                    app.seed = seed
+                    app.seed_error = false
+                    app.rebuild()
+                }
+                .None => {
+                    app.seed_error = true
+                }
+            }
+        }
+        .NewSeed => {
+            app.seed = app.seed.wrapping_add(1)
+            app.seed_text = "${app.seed}"
+            app.seed_error = false
+            app.rebuild()
+        }
+        .SetPoints { value } => {
+            app.points = std.num.clamp(value, MIN_POINTS, MAX_POINTS)
+            app.rebuild()
+        }
+    }
+    move cmds
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let status = provide { ui.WindowHost } {
+        ui.run("Chaos Garden", WINDOW_W, WINDOW_H, initial_app(), draw, on)
+    }
+    if status == 2u8 {
+        std.sys.Stdio.eprintln("Chaos Garden could not open a native window. Use it from a graphical session.")
+    }
+    status
+}

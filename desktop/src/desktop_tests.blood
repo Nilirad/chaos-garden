@@ -1,0 +1,140 @@
+namespace desktop
+
+priv fn test_app() -> App {
+    let shape: desktop.ifs.Shape = .Fern
+    let seed: u64 = 7
+    let points: u64 = 2000
+    App {
+        shape,
+        seed,
+        seed_text: "7",
+        seed_error: false,
+        points,
+        grid: sample(shape, seed, points),
+    }
+}
+
+priv fn send(mut app: App, move msg: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    let _ = on(mut app, move msg, move cmds)
+}
+
+priv fn seed_value(text: str) -> Option<u64> {
+    parse_seed(text)
+}
+
+test "defaults start on the fern with seed 7 and 200000 points" {
+    let app = initial_app()
+    assert app.shape is .Fern
+    assert app.seed == 7 && app.seed_text == "7" && !app.seed_error
+    assert app.points == 200_000
+    assert app.grid.width == 144 && app.grid.height == 288
+    assert app.grid.peak > 0
+}
+
+test "seed parsing accepts whole numbers and rejects everything else" {
+    match seed_value("42") {
+        .Some(value) => assert value == 42,
+        .None => assert false,
+    }
+    match seed_value(" 42 ") {
+        .Some(value) => assert value == 42,
+        .None => assert false,
+    }
+    assert seed_value("") is .None
+    assert seed_value("-1") is .None
+    assert seed_value("4.2") is .None
+    assert seed_value("lotus") is .None
+}
+
+test "seed edits rebuild the walk and reject non-numbers" {
+    let app = test_app()
+    let starting = app.seed
+    let expected = sample(app.shape, starting, app.points)
+    send(mut app, .SeedEdited { value: "lotus" })
+    assert app.seed == starting && app.seed_text == "lotus" && app.seed_error
+    assert app.grid.heat == expected.heat
+
+    send(mut app, .SeedEdited { value: " 42 " })
+    assert app.seed == 42 && app.seed_text == " 42 " && !app.seed_error
+    let rebuilt = sample(app.shape, 42, app.points)
+    assert app.grid.heat == rebuilt.heat
+}
+
+test "new seed advances the walk and clears an invalid field" {
+    let app = test_app()
+    send(mut app, .SeedEdited { value: "lotus" })
+    assert app.seed_error
+    send(mut app, .NewSeed)
+    assert app.seed == 8 && app.seed_text == "8" && !app.seed_error
+    send(mut app, .NewSeed)
+    assert app.seed == 9 && app.seed_text == "9" && !app.seed_error
+}
+
+test "shape changes rebuild the grid and detail changes clamp" {
+    let app = test_app()
+    send(mut app, .SetShape { index: 1 })
+    assert app.shape is .Sierpinski
+    assert app.grid.width == 256 && app.grid.height == 226
+    send(mut app, .SetShape { index: 0 })
+    assert app.shape is .Fern
+    assert app.grid.width == 144 && app.grid.height == 288
+
+    send(mut app, .SetPoints { value: 1 })
+    assert app.points == MIN_POINTS
+    send(mut app, .SetPoints { value: 999_999 })
+    assert app.points == MAX_POINTS
+}
+
+test "stage fit keeps both grids inside the stage" {
+    let stage_w = WINDOW_W - ROOT_PAD * 2.0 - SIDEBAR_W - GAP
+    let stage_h = WINDOW_H - ROOT_PAD * 2.0
+    let fern = grid_size(.Fern)
+    let (fern_x, fern_y, fern_scale) = stage_fit(fern.0, fern.1, stage_w, stage_h)
+    assert fern_scale > 0.0
+    assert fern_x >= 0.0 && fern_y >= 0.0
+    assert fern_x + fern.0.to_f32() * fern_scale <= stage_w + 0.001
+    assert fern_y + fern.1.to_f32() * fern_scale <= stage_h + 0.001
+
+    let triangle = grid_size(.Sierpinski)
+    let (triangle_x, triangle_y, triangle_scale) = stage_fit(triangle.0, triangle.1, stage_w, stage_h)
+    assert triangle_scale > 0.0
+    assert triangle_x >= 0.0 && triangle_y >= 0.0
+    assert triangle_x + triangle.0.to_f32() * triangle_scale <= stage_w + 0.001
+    assert triangle_y + triangle.1.to_f32() * triangle_scale <= stage_h + 0.001
+}
+
+test "mesh draws two triangles per occupied cell and skips empty cells" {
+    let heat: Vec<u32> = Vec.filled<u32>(3, 0)
+    heat[1] = 5
+    let grid = desktop.ifs.Density { width: 3, height: 1, heat, peak: 5 }
+    let palette = desktop.ifs.palette_for(.Fern, 7)
+    assert mesh_for(grid, palette, 300.0, 160.0).len() == 2
+
+    let empty_heat: Vec<u32> = Vec.filled<u32>(3, 0)
+    let empty = desktop.ifs.Density { width: 3, height: 1, heat: empty_heat, peak: 0 }
+    assert mesh_for(empty, palette, 300.0, 160.0).len() == 0
+}
+
+test "headless window responds to the shape shortcut and new seed button" {
+    let w = ui.Scene.open<Msg>(64, WINDOW_W, WINDOW_H)
+    let sh = ui.Window.headless(.Dark)
+    let app = test_app()
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, draw)
+
+    w.input_with(mut app, .Key { key: .Char { ch: '2' }, mods: ui.Mods {} }, draw, on)
+    let _ = w.step_with(app, mut sh, text, draw)
+    assert app.shape is .Sierpinski
+    assert app.grid.width == 256 && app.grid.height == 226
+
+    let button = ui.key("root").child("sidebar").child("sidebar-inner").child("seed").child("seed-row").child("new-seed")
+    let .Some(node) = w.a11y.node(button) else {
+        assert false
+        return
+    }
+    assert node.role is .Button
+    let before = app.seed
+    w.input_with(mut app, .Activate { id: button }, draw, on)
+    assert app.seed == before + 1 && app.seed_text == "${before + 1}" && !app.seed_error
+}

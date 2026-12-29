@@ -1,0 +1,176 @@
+/// Chaos Garden prints an attractor as braille.
+namespace garden
+
+/// The name supplied on the command line was not a known shape.
+priv struct UnknownShape {
+    name: str,
+}
+
+/// Braille dot bits in reading order: each row left to right, top to bottom.
+priv const DOT_BITS: [u8; 8] = [0x01, 0x08, 0x02, 0x10, 0x04, 0x20, 0x40, 0x80]
+
+priv const MIN_COLS: u64 = 16
+priv const MAX_COLS: u64 = 160
+priv const MIN_ROWS: u64 = 8
+priv const MAX_ROWS: u64 = 80
+priv const MIN_POINTS: u64 = 1
+priv const MAX_POINTS: u64 = 2_000_000
+
+/// Draw a chaos attractor as braille in the terminal.
+@derive(cli.Command)
+priv struct Garden {
+    @cli.Command(default: "fern", help: "Attractor to draw: fern or sierpinski")
+    shape: str,
+    @cli.Command(default: "7", help: "Seed for the point walk and color palette")
+    seed: u64,
+    @cli.Command(default: "200000", help: "Number of points to plot")
+    points: u64,
+    @cli.Command(default: "0", help: "Width in terminal cells; 0 chooses a size")
+    width: u64,
+    @cli.Command(default: "0", help: "Height in terminal cells; 0 chooses a size")
+    height: u64,
+    @cli.Command(help: "Disable ANSI color")
+    mono: bool,
+}
+
+/// All the choices needed to draw one picture, with defaults and limits already applied.
+@derive(Copy)
+priv struct Art {
+    shape: garden.ifs.Shape,
+    seed: u64,
+    points: u64,
+    cols: u64,
+    rows: u64,
+    color: bool,
+}
+
+/// A finished braille picture: one mask and one visit count per character cell.
+priv struct Braille {
+    cols: u64,
+    rows: u64,
+    marks: Vec<u8>,
+    heat: Vec<u32>,
+    peak: u32,
+}
+
+priv fn shape_named(name: str) -> garden.ifs.Shape fails { UnknownShape } {
+    match name {
+        "fern" => .Fern,
+        "sierpinski" => .Sierpinski,
+        _ => fail UnknownShape { name: name.clone() },
+    }
+}
+
+priv fn extent(requested: u64, automatic: u64, lo: u64, hi: u64) -> u64 {
+    if requested == 0 {
+        automatic
+    } else {
+        std.num.clamp(requested, lo, hi)
+    }
+}
+
+priv fn Braille.from_density(density: garden.ifs.Density, cols: u64, rows: u64) -> Braille {
+    let marks: Vec<u8> = Vec.filled<u8>(cols * rows, 0)
+    let heat: Vec<u32> = Vec.filled<u32>(cols * rows, 0)
+    let peak: u32 = 0
+    for row in 0..rows {
+        for col in 0..cols {
+            let mask: u8 = 0
+            let hits: u32 = 0
+            for dy in 0..4u64 {
+                for dx in 0..2u64 {
+                    let source = density.heat[(row * 4 + dy) * density.width + col * 2 + dx]
+                    if source > 0 {
+                        mask |= DOT_BITS[dy * 2 + dx]
+                    }
+                    hits += source
+                }
+            }
+            let cell = row * cols + col
+            marks[cell] = mask
+            heat[cell] = hits
+            if hits > peak {
+                peak = hits
+            }
+        }
+    }
+    Braille { cols, rows, marks, heat, peak }
+}
+
+/// A mask of zero is blank; every other mask is one braille code point.
+priv fn braille(mask: u8) -> str {
+    if mask == 0 {
+        " "
+    } else {
+        std.text.from_scalar(0x2800u32 + mask.to_u32())
+    }
+}
+
+priv fn push_rgb(mut out: str, color: garden.ifs.Rgb) {
+    out.push_byte(27)
+    out.push("[38;2;")
+    out.push_u64(color.r.to_u64())
+    out.push_byte(';')
+    out.push_u64(color.g.to_u64())
+    out.push_byte(';')
+    out.push_u64(color.b.to_u64())
+    out.push_byte('m')
+}
+
+priv fn push_reset(mut out: str) {
+    out.push_byte(27)
+    out.push("[0m")
+}
+
+/// One string, one write: the renderer has no access to the terminal.
+priv fn Braille.paint(picture: Braille, palette: garden.ifs.Palette, use_color: bool) -> str {
+    let out = ""
+    for row in 0..picture.rows {
+        for col in 0..picture.cols {
+            let cell = row * picture.cols + col
+            let mask = picture.marks[cell]
+            if use_color && mask != 0 {
+                push_rgb(mut out, garden.ifs.color_for(palette, picture.heat[cell], picture.peak))
+                out.push(braille(mask))
+                push_reset(mut out)
+            } else {
+                out.push(braille(mask))
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn render(art: Art) -> str {
+    let density = garden.ifs.density(art.shape, art.seed, art.points, art.cols * 2, art.rows * 4)
+    let picture = Braille.from_density(density, art.cols, art.rows)
+    picture.paint(garden.ifs.palette_for(art.shape, art.seed), art.color)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    try {
+        let options = cli.parse<Garden>(std.os.args())?
+        let shape = shape_named(options.shape)?
+        let sizes = garden.ifs.shape_terminal_size(shape)
+        let cols = extent(options.width, sizes.0, MIN_COLS, MAX_COLS)
+        let rows = extent(options.height, sizes.1, MIN_ROWS, MAX_ROWS)
+        let art = Art {
+            shape,
+            seed: options.seed,
+            points: std.num.clamp(options.points, MIN_POINTS, MAX_POINTS),
+            cols,
+            rows,
+            color: !options.mono && std.sys.Stdio.is_tty(1),
+        }
+        std.sys.Stdio.write_out(render(art))?
+        0
+    } catch {
+        UnknownShape { name } => {
+            std.sys.Stdio.eprintln("unknown shape '$name'; use fern or sierpinski")
+            2
+        },
+        std.sys.IoError { .. } => 1,
+        usage => cli.report(usage),
+    }
+}
