@@ -5,27 +5,96 @@ namespace desktop
 priv const WINDOW_W: f32 = 1120.0
 priv const WINDOW_H: f32 = 760.0
 priv const ROOT_PAD: f32 = 24.0
+priv const WORKSPACE_BOTTOM: f32 = 12.0
+priv const BAR_HEIGHT: f32 = 112.0
 priv const GAP: f32 = 20.0
 priv const SIDEBAR_W: f32 = 300.0
 priv const STAGE_INSET: f32 = 28.0
 priv const MIN_POINTS: u64 = 40_000
 priv const MAX_POINTS: u64 = 400_000
 priv const POINT_STEP: u64 = 20_000
+priv const MIN_SPEED: u64 = 5_000
+priv const MAX_SPEED: u64 = 100_000
+priv const SPEED_STEP: u64 = 5_000
+priv const DEFAULT_SPEED: u64 = 20_000
+priv const FRAME_MS: i64 = 33
+priv const MAX_FRAME_DT_NS: u64 = 100_000_000
+priv const COOLING_MS: f32 = 300.0
+priv const HOT_MIX: f32 = 0.85
+priv const GLOW_CUTOFF: f32 = 0.01
+priv const STEP_DEFAULT: u64 = 1_000
+// Lg button metrics, used to reserve one width for both Play and Pause labels.
+priv const PLAY_BUTTON_FONT_PT: f32 = 14.0
+priv const PLAY_BUTTON_PAD_X: f32 = 32.0
+
+@derive(Copy, Eq)
+priv enum Direction { Forward, Reverse }
 
 priv enum Msg {
+    Start
+    Frame
+    PlayPause
+    Reset
+    Apply
+    Step
+    StepEdited { value: str }
+    Seek { value: u64 }
+    SetSpeed { value: u64 }
+    SetDirection { reverse: bool }
     SetShape { index: u64 }
     SeedEdited { value: str }
     NewSeed
     SetPoints { value: u64 }
 }
 
-priv struct App {
+priv struct Settings {
+    speed: u64,
+    direction: Direction,
+    step_text: str,
+    step_value: u64,
+    step_error: bool,
+}
+
+priv struct Model {
+    walk: desktop.ifs.Walk,
+    targets: Vec<ui.Color>,
+}
+
+priv struct Canvas {
+    progress: u64,
+    counts: Vec<u32>,
+    glow: Vec<f32>,
+    carry: u64,
+}
+
+@derive(Copy)
+priv struct Transport {
+    playing: bool,
+    frame_pending: bool,
+    last_frame_ns: u64,
+}
+
+priv struct Draft {
     shape: desktop.ifs.Shape
     seed: u64
     seed_text: str
     seed_error: bool
     points: u64
-    grid: desktop.ifs.Density
+}
+
+priv struct Simulation {
+    shape: desktop.ifs.Shape
+    seed: u64
+    points: u64
+    model: Model
+}
+
+priv struct App {
+    draft: Draft
+    sim: Simulation
+    settings: Settings
+    canvas: Canvas
+    transport: Transport
 }
 
 priv fn grid_size(shape: desktop.ifs.Shape) -> (u64, u64) {
@@ -35,27 +104,224 @@ priv fn grid_size(shape: desktop.ifs.Shape) -> (u64, u64) {
     }
 }
 
-priv fn sample(shape: desktop.ifs.Shape, seed: u64, points: u64) -> desktop.ifs.Density {
+priv fn make_model(shape: desktop.ifs.Shape, seed: u64, points: u64) -> Model {
     let sizes = grid_size(shape)
-    desktop.ifs.density(shape, seed, points, sizes.0, sizes.1)
+    let walk = desktop.ifs.walk(shape, seed, points, sizes.0, sizes.1)
+    let palette = desktop.ifs.palette_for(shape, seed)
+    let targets: Vec<ui.Color> = []
+    for i in 0..walk.density.heat.len() {
+        targets.push(ui_color(desktop.ifs.color_for(
+            palette,
+            walk.density.heat[i],
+            walk.density.peak,
+        )))
+    }
+    Model { walk, targets }
 }
 
-priv fn initial_app() -> App {
-    let shape: desktop.ifs.Shape = .Fern
-    let seed: u64 = 7
-    let points: u64 = 200_000
-    App {
-        shape,
-        seed,
-        seed_text: "7",
-        seed_error: false,
-        points,
-        grid: sample(shape, seed, points),
+priv fn blank_canvas(model: Model) -> Canvas {
+    let count = model.walk.density.heat.len()
+    Canvas {
+        progress: 0,
+        counts: Vec.filled<u32>(count, 0),
+        glow: Vec.filled<f32>(count, 0.0),
+        carry: 0,
     }
 }
 
-priv fn App.rebuild(mut app: App) {
-    app.grid = sample(app.shape, app.seed, app.points)
+priv fn full_canvas(model: Model) -> Canvas {
+    Canvas {
+        progress: model.walk.cells.len(),
+        counts: model.walk.density.heat.clone(),
+        glow: Vec.filled<f32>(model.walk.density.heat.len(), 0.0),
+        carry: 0,
+    }
+}
+
+priv fn make_simulation(shape: desktop.ifs.Shape, seed: u64, points: u64) -> Simulation {
+    let model = make_model(shape, seed, points)
+    Simulation { shape, seed, points, model }
+}
+
+priv fn make_draft(shape: desktop.ifs.Shape, seed: u64, points: u64) -> Draft {
+    Draft {
+        shape,
+        seed,
+        seed_text: "${seed}",
+        seed_error: false,
+        points,
+    }
+}
+
+priv fn app_with(shape: desktop.ifs.Shape, seed: u64, points: u64) -> App {
+    let sim = make_simulation(shape, seed, points)
+    let draft = make_draft(shape, seed, points)
+    let canvas = blank_canvas(sim.model)
+    App {
+        draft,
+        sim,
+        settings: Settings {
+            speed: DEFAULT_SPEED,
+            direction: .Forward,
+            step_text: "${STEP_DEFAULT}",
+            step_value: STEP_DEFAULT,
+            step_error: false,
+        },
+        canvas,
+        transport: Transport {
+            playing: false,
+            frame_pending: false,
+            last_frame_ns: 0,
+        },
+    }
+}
+
+priv fn initial_app() -> App {
+    app_with(.Fern, 7, 200_000)
+}
+
+priv fn draft_differs(draft: Draft, sim: Simulation) -> bool {
+    draft.shape != sim.shape || draft.seed != sim.seed || draft.points != sim.points
+}
+
+priv fn can_apply(app: App) -> bool {
+    !app.draft.seed_error && draft_differs(app.draft, app.sim)
+}
+
+priv fn preview_palette(app: App) -> desktop.ifs.Palette {
+    if app.draft.seed_error {
+        desktop.ifs.palette_for(app.sim.shape, app.sim.seed)
+    } else {
+        desktop.ifs.palette_for(app.draft.shape, app.draft.seed)
+    }
+}
+
+priv fn App.apply_draft(mut app: App) {
+    if !can_apply(app) {
+        return
+    }
+    let sim = make_simulation(app.draft.shape, app.draft.seed, app.draft.points)
+    app.sim = sim
+    app.canvas = blank_canvas(app.sim.model)
+    app.settings.direction = .Forward
+    app.transport.playing = true
+    app.transport.last_frame_ns = 0
+}
+
+priv fn App.reset_canvas(mut app: App) {
+    app.canvas = blank_canvas(app.sim.model)
+    app.transport.playing = false
+    app.transport.last_frame_ns = 0
+}
+
+priv fn App.ensure_frame(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    if !app.transport.frame_pending {
+        app.transport.frame_pending = true
+        cmds.after(std.time.millis(FRAME_MS), .Frame)
+    }
+}
+
+priv fn has_glow(canvas: Canvas) -> bool {
+    for value in canvas.glow {
+        if value > 0.0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn needs_pump(app: App) -> bool {
+    app.transport.playing || has_glow(app.canvas)
+}
+
+priv fn Canvas.cool(mut canvas: Canvas, factor: f32) {
+    for i in 0..canvas.glow.len() {
+        let next = canvas.glow[i] * factor
+        if next > GLOW_CUTOFF {
+            canvas.glow[i] = next
+        } else {
+            canvas.glow[i] = 0.0
+        }
+    }
+}
+
+/// Advance the point walk when playing and cool flashes regardless of pause.
+priv fn advance_frame(mut app: App, now_ns: u64) {
+    let previous = app.transport.last_frame_ns
+    app.transport.last_frame_ns = now_ns
+    let elapsed = if previous == 0 || now_ns <= previous {
+        0u64
+    } else {
+        now_ns - previous
+    }
+    let dt_ns = if elapsed > MAX_FRAME_DT_NS { MAX_FRAME_DT_NS } else { elapsed }
+    let dt_ms = dt_ns.to_f32() / 1_000_000.0
+    app.canvas.cool(std.f32.exp(-dt_ms / COOLING_MS))
+
+    if !app.transport.playing {
+        return
+    }
+
+    let total = app.sim.points
+    let at_end = match app.settings.direction {
+        .Forward => app.canvas.progress == total,
+        .Reverse => app.canvas.progress == 0,
+    }
+    if at_end {
+        app.transport.playing = false
+        app.canvas.carry = 0
+        return
+    }
+
+    app.canvas.carry += dt_ns * app.settings.speed
+    let whole = app.canvas.carry / 1_000_000_000
+    app.canvas.carry = app.canvas.carry % 1_000_000_000
+    if whole == 0 {
+        return
+    }
+
+    match app.settings.direction {
+        .Forward => {
+            let remaining = total - app.canvas.progress
+            let take = if whole > remaining { remaining } else { whole }
+            let from = app.canvas.progress
+            let to = from + take
+            for index in from..to {
+                let cell = app.sim.model.walk.cells[index]
+                if cell != desktop.ifs.OFF_GRID {
+                    let at = cell.to_u64()
+                    app.canvas.counts[at] += 1
+                    app.canvas.glow[at] = 1.0
+                }
+            }
+            app.canvas.progress = to
+            if to == total {
+                app.transport.playing = false
+                app.canvas.carry = 0
+            }
+        }
+        .Reverse => {
+            let take = if whole > app.canvas.progress { app.canvas.progress } else { whole }
+            let from = app.canvas.progress - take
+            let stop = app.canvas.progress
+            for index in from..stop {
+                let cell = app.sim.model.walk.cells[index]
+                if cell != desktop.ifs.OFF_GRID {
+                    let at = cell.to_u64()
+                    let left = app.canvas.counts[at] - 1
+                    app.canvas.counts[at] = left
+                    if left == 0 {
+                        app.canvas.glow[at] = 0.0
+                    }
+                }
+            }
+            app.canvas.progress = from
+            if from == 0 {
+                app.transport.playing = false
+                app.canvas.carry = 0
+            }
+        }
+    }
 }
 
 priv fn parse_seed(text: str) -> Option<u64> {
@@ -69,6 +335,76 @@ priv fn parse_seed(text: str) -> Option<u64> {
         std.Malformed { .. } => .None,
         std.Overflow {} => .None,
     }
+}
+
+priv fn parse_step(text: str) -> Option<u64> {
+    match parse_seed(text) {
+        .Some(value) => if value == 0u64 { .None } else { .Some(value) },
+        .None => .None,
+    }
+}
+
+priv fn step_target(
+    progress: u64,
+    total: u64,
+    amount: u64,
+    direction: Direction,
+) -> u64 {
+    match direction {
+        .Forward => {
+            let remaining = total - progress
+            if amount >= remaining { total } else { progress + amount }
+        }
+        .Reverse => {
+            if amount >= progress { 0u64 } else { progress - amount }
+        }
+    }
+}
+
+priv fn Canvas.clear_glows(mut canvas: Canvas) {
+    for i in 0..canvas.glow.len() {
+        canvas.glow[i] = 0.0
+    }
+}
+
+/// Move the playhead directly, clearing flashes and pausing the walk.
+priv fn seek_to(mut app: App, requested: u64) {
+    let total = app.sim.points
+    let target = if requested > total { total } else { requested }
+    let current = app.canvas.progress
+    if target == current {
+        return
+    }
+
+    if target == 0 {
+        app.canvas = blank_canvas(app.sim.model)
+    } else if target == total {
+        app.canvas = full_canvas(app.sim.model)
+    } else {
+        if target > current {
+            for index in current..target {
+                let cell = app.sim.model.walk.cells[index]
+                if cell != desktop.ifs.OFF_GRID {
+                    let at = cell.to_u64()
+                    app.canvas.counts[at] += 1
+                }
+            }
+        } else {
+            for index in target..current {
+                let cell = app.sim.model.walk.cells[index]
+                if cell != desktop.ifs.OFF_GRID {
+                    let at = cell.to_u64()
+                    app.canvas.counts[at] -= 1
+                }
+            }
+        }
+        app.canvas.progress = target
+    }
+
+    app.canvas.clear_glows()
+    app.canvas.carry = 0
+    app.transport.playing = false
+    app.transport.last_frame_ns = 0
 }
 
 priv fn ui_color(color: desktop.ifs.Rgb) -> ui.Color {
@@ -92,23 +428,41 @@ priv fn stage_fit(grid_w: u64, grid_h: u64, stage_w: f32, stage_h: f32) -> (f32,
     (origin_x, origin_y, scale)
 }
 
-/// The heat grid becomes a field of tiny colored quads. The mesh uses the stage's own
-/// coordinates and leaves empty cells transparent.
+priv fn direction_index(direction: Direction) -> u64 {
+    match direction {
+        .Forward => 0u64,
+        .Reverse => 1u64,
+    }
+}
+
+priv fn flash_ink(target: ui.Color, glow: f32) -> ui.Color {
+    ui.Color.mix_srgb(
+        target,
+        ui.Color.srgb(255, 255, 255, 1.0),
+        std.f32.clamp(glow, 0.0, 1.0) * HOT_MIX,
+    )
+}
+
+/// The current canvas becomes a field of tiny colored cells. Empty cells stay transparent;
+/// active cells blend their target color toward white by their glow.
 priv fn mesh_for(
-    grid: desktop.ifs.Density,
-    palette: desktop.ifs.Palette,
+    width: u64,
+    height: u64,
+    counts: Vec<u32>,
+    glow: Vec<f32>,
+    targets: Vec<ui.Color>,
     stage_w: f32,
     stage_h: f32,
 ) -> Vec<ui.engine.TriInst> {
-    let (origin_x, origin_y, scale) = stage_fit(grid.width, grid.height, stage_w, stage_h)
+    let (origin_x, origin_y, scale) = stage_fit(width, height, stage_w, stage_h)
     let mesh: Vec<ui.engine.TriInst> = []
-    for row in 0..grid.height {
+    for row in 0..height {
         let y0 = origin_y + row.to_f32() * scale
         let y1 = y0 + scale
-        for col in 0..grid.width {
-            let heat = grid.heat[row * grid.width + col]
-            if heat > 0 {
-                let ink = ui_color(desktop.ifs.color_for(palette, heat, grid.peak))
+        for col in 0..width {
+            let cell = row * width + col
+            if counts[cell] > 0 {
+                let ink = flash_ink(targets[cell], glow[cell])
                 let x0 = origin_x + col.to_f32() * scale
                 let x1 = x0 + scale
                 mesh.push(ui.engine.tri_solid(x0, y0, x1, y0, x1, y1, ink, 1.0, ui.engine.NO_CLIP, 0u32))
@@ -121,14 +475,36 @@ priv fn mesh_for(
 
 priv fn draw(app: App, mut v: ui.View<Msg>) {
     let theme = ui.Theme.dark()
-    let palette = desktop.ifs.palette_for(app.shape, app.seed)
+    let palette = desktop.ifs.palette_for(app.sim.shape, app.sim.seed)
+    let palette_preview = preview_palette(app)
+    let grid = app.sim.model.walk.density
+    let playback_status = if app.transport.playing { "playing" } else { "paused" }
+    let apply_ready = can_apply(app)
+    let play_font = ui.Font.aligned(PLAY_BUTTON_FONT_PT, ui.FACE_MEDIUM, .Center)
+    let play_button_w = std.f32.max(v.measure_text("Pause", play_font), v.measure_text("Play", play_font)) + PLAY_BUTTON_PAD_X
     let backdrop_from = ui.Color.mix_srgb(theme.bg, ui_color(palette.dark), 0.05)
     let backdrop_to = ui.Color.mix_srgb(theme.bg, ui_color(palette.dark), 0.22)
     let stage_w = std.f32.max(v.width() - ROOT_PAD * 2.0 - SIDEBAR_W - GAP, 1.0)
-    let stage_h = std.f32.max(v.height() - ROOT_PAD * 2.0, 1.0)
-    let mesh = mesh_for(app.grid, palette, stage_w, stage_h)
+    let stage_h = std.f32.max(v.height() - BAR_HEIGHT - ROOT_PAD - WORKSPACE_BOTTOM, 1.0)
+    let mesh = mesh_for(
+        grid.width,
+        grid.height,
+        app.canvas.counts,
+        app.canvas.glow,
+        app.sim.model.targets,
+        stage_w,
+        stage_h,
+    )
 
-    let root_style = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(ROOT_PAD) })
+    let root_style = v.style(ui.Style { bg: .Some(theme.bg) })
+    let workspace_style = v.style(ui.Style {
+        pad: ui.Insets { left: ROOT_PAD, top: ROOT_PAD, right: ROOT_PAD, bottom: WORKSPACE_BOTTOM }
+    })
+    let bar_style = v.style(ui.Style { bg: .Some(theme.surface) })
+    let bar_rule_style = v.style(ui.Style { bg: .Some(theme.border) })
+    let bar_inner_style = v.style(ui.Style {
+        pad: ui.Insets { left: ROOT_PAD, top: 12.0, right: ROOT_PAD, bottom: 12.0 }
+    })
     let sidebar_style = v.style(ui.Style {
         bg: .Some(theme.surface)
         border_w: 1.0
@@ -181,158 +557,371 @@ priv fn draw(app: App, mut v: ui.View<Msg>) {
         pad: ui.Insets.xy(12.0, 9.0)
         color: .Some(theme.text)
     })
+    let field_error_style = v.style(ui.Style {
+        bg: .Some(theme.bg)
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(248, 113, 113, 1.0))
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 9.0)
+        color: .Some(theme.text)
+    })
+    let step_field_style = if app.settings.step_error { field_error_style } else { field_style }
     let swatch_dark = v.style(ui.Style {
-        bg: .Some(ui_color(palette.dark))
+        bg: .Some(ui_color(palette_preview.dark))
         border_w: 1.0
         border: .Some(theme.border)
         radius: 13.0
         corners: .Circle
     })
     let swatch_light = v.style(ui.Style {
-        bg: .Some(ui_color(palette.light))
+        bg: .Some(ui_color(palette_preview.light))
         border_w: 1.0
         border: .Some(theme.border)
         radius: 13.0
         corners: .Circle
     })
 
-    v.row("root", ui.Box { w: .Fill, h: .Fill, gap: GAP, style: root_style }, |mut v| {
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root_style }, |mut v| {
         v.key(ui.KeyIn.Char { ch: 49u32 }, ui.Mods {}, .SetShape { index: 0 })
         v.key(ui.KeyIn.Char { ch: 50u32 }, ui.Mods {}, .SetShape { index: 1 })
         v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods {}, .NewSeed)
 
-        v.scroll("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, style: sidebar_style }, |mut v| {
-            v.col("sidebar-inner", ui.Box { gap: 18.0, h: .Hug }, |mut v| {
-                v.col("heading", ui.Box { gap: 3.0, h: .Hug }, |mut v| {
-                    v.text("title", "Chaos Garden", title_style)
-                    v.describe_heading()
-                    v.text("subtitle", "A point, a few affine maps, and a little patience.", subtitle_style)
-                })
+        v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: GAP, style: workspace_style }, |mut v| {
+            v.scroll("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, style: sidebar_style }, |mut v| {
+                v.col("sidebar-inner", ui.Box { gap: 18.0, h: .Hug }, |mut v| {
+                    v.col("heading", ui.Box { gap: 3.0, h: .Hug }, |mut v| {
+                        v.text("title", "Chaos Garden", title_style)
+                        v.describe_heading()
+                        v.text("subtitle", "A point, a few affine maps, and a little patience.", subtitle_style)
+                    })
 
-                v.col("attractor", ui.Box { gap: 8.0, h: .Hug }, |mut v| {
-                    v.text("label", "ATTRACTOR", section_style)
-                    ui.kit.segments(
-                        mut v,
-                        "mode",
-                        ["Fern", "Sierpinski"],
-                        if app.shape is .Fern { 0u64 } else { 1u64 },
-                        248.0,
-                        .Dark,
-                        |index| .SetShape { index },
-                    )
-                })
-
-                v.col("seed", ui.Box { gap: 8.0, h: .Hug }, |mut v| {
-                    v.text("label", "SEED", section_style)
-                    v.row("seed-row", ui.Box { gap: 8.0, h: .Hug, align: .Center }, |mut v| {
-                        v.field(
-                            "seed",
-                            "Seed",
-                            app.seed_text,
-                            ui.FieldSpec {
-                                w: .Fill,
-                                h: .Fixed { pt: 40.0 },
-                                style: field_style,
-                            },
-                            |move text| .SeedEdited { value: move text },
-                        )
-                        ui.kit.button(
+                    v.col("attractor", ui.Box { gap: 8.0, h: .Hug }, |mut v| {
+                        v.text("label", "ATTRACTOR", section_style)
+                        ui.kit.segments(
                             mut v,
-                            "new-seed",
-                            "New seed",
-                            ui.kit.ButtonStyle { kind: .Secondary, size: .Lg },
+                            "mode",
+                            ["Fern", "Sierpinski"],
+                            if app.draft.shape is .Fern { 0u64 } else { 1u64 },
+                            248.0,
                             .Dark,
-                            Msg.NewSeed,
+                            |index| .SetShape { index },
                         )
                     })
-                    if app.seed_error {
-                        v.text("error", "Enter a whole number", error_style)
-                    } else {
-                        v.text("seed-note", "walk and palette", small_style)
-                    }
-                })
 
-                v.col("detail", ui.Box { gap: 6.0, h: .Hug }, |mut v| {
-                    v.row("detail-head", ui.Box { gap: 8.0, h: .Hug, align: .Center }, |mut v| {
-                        v.text("label", "DETAIL", section_style)
-                        v.space()
-                        v.text("value", "${app.points} points", count_style)
+                    v.col("seed", ui.Box { gap: 8.0, h: .Hug }, |mut v| {
+                        v.text("label", "SEED", section_style)
+                        v.row("seed-row", ui.Box { gap: 8.0, h: .Hug, align: .Center }, |mut v| {
+                            v.field(
+                                "seed",
+                                "Seed",
+                                app.draft.seed_text,
+                                ui.FieldSpec {
+                                    w: .Fill,
+                                    h: .Fixed { pt: 40.0 },
+                                    style: field_style,
+                                },
+                                |move text| .SeedEdited { value: move text },
+                            )
+                            ui.kit.button(
+                                mut v,
+                                "new-seed",
+                                "New seed",
+                                ui.kit.ButtonStyle { kind: .Secondary, size: .Lg },
+                                .Dark,
+                                Msg.NewSeed,
+                            )
+                        })
+                        if app.draft.seed_error {
+                            v.text("error", "Enter a whole number", error_style)
+                        } else {
+                            v.text("seed-note", "walk and palette", small_style)
+                        }
                     })
-                    ui.kit.slider(
+
+                    v.col("palette", ui.Box { gap: 8.0, h: .Hug }, |mut v| {
+                        v.text("label", "PALETTE", section_style)
+                        v.row("swatches", ui.Box { gap: 8.0, h: .Hug, align: .Center }, |mut v| {
+                            v.rect("dark", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, style: swatch_dark })
+                            v.rect("light", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, style: swatch_light })
+                            v.text("note", "preview from seed", small_style)
+                        })
+                    })
+
+                    v.col("detail", ui.Box { gap: 6.0, h: .Hug }, |mut v| {
+                        v.row("detail-head", ui.Box { gap: 8.0, h: .Hug, align: .Center }, |mut v| {
+                            v.text("label", "DETAIL", section_style)
+                            v.space()
+                            v.text("value", "${app.draft.points} points", count_style)
+                        })
+                        ui.kit.slider(
+                            mut v,
+                            "points",
+                            "Points",
+                            app.draft.points.to_f32(),
+                            ui.kit.SliderSpec {
+                                min: MIN_POINTS.to_f32(),
+                                max: MAX_POINTS.to_f32(),
+                                step: POINT_STEP.to_f32(),
+                                width: 236.0,
+                            },
+                            .Dark,
+                            |value| .SetPoints { value: value.to_u64() },
+                        )
+                    })
+
+                    ui.kit.button(
                         mut v,
-                        "points",
-                        "Points",
-                        app.points.to_f32(),
-                        ui.kit.SliderSpec {
-                            min: MIN_POINTS.to_f32(),
-                            max: MAX_POINTS.to_f32(),
-                            step: POINT_STEP.to_f32(),
-                            width: 236.0,
+                        "apply",
+                        "Apply",
+                        ui.kit.ButtonStyle {
+                            kind: if apply_ready { .Primary } else { .Secondary },
+                            size: .Lg,
+                            disabled: !apply_ready,
+                            fill: true,
                         },
                         .Dark,
-                        |value| .SetPoints { value: value.to_u64() },
+                        Msg.Apply,
                     )
                 })
+            })
 
-                v.col("palette", ui.Box { gap: 8.0, h: .Hug }, |mut v| {
-                    v.text("label", "PALETTE", section_style)
-                    v.row("swatches", ui.Box { gap: 8.0, h: .Hug, align: .Center }, |mut v| {
-                        v.rect("dark", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, style: swatch_dark })
-                        v.rect("light", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, style: swatch_light })
-                        v.text("note", "selected by seed", small_style)
-                    })
+            v.stack("stage", ui.Box { w: .Fill, h: .Fill, style: stage_style }, |mut v| {
+                v.tris(mesh)
+            })
+            v.describe_image("${shape_name(app.sim.shape)}, seed ${app.sim.seed}, ${app.sim.points} points, ${app.canvas.progress} shown, ${playback_status}")
+        })
+
+        v.col("transport", ui.Box { w: .Fill, h: .Fixed { pt: BAR_HEIGHT }, style: bar_style }, |mut v| {
+            v.rect("rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: bar_rule_style })
+            v.col("transport-inner", ui.Box { w: .Fill, h: .Fill, gap: 8.0, justify: .Center, style: bar_inner_style }, |mut v| {
+                let scan_w = std.f32.max(v.width() - 200.0, 180.0)
+                v.row("scan-row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                    v.text("label", "WALK", section_style)
+                    ui.kit.slider(
+                        mut v,
+                        "scan-bar",
+                        "Walk progress",
+                        app.canvas.progress.to_f32(),
+                        ui.kit.SliderSpec {
+                            min: 0.0,
+                            max: app.sim.points.to_f32(),
+                            step: 1.0,
+                            width: scan_w,
+                        },
+                        .Dark,
+                        |value| .Seek { value: value.to_u64() },
+                    )
+                    v.text("value", "${app.canvas.progress} / ${app.sim.points}", count_style)
                 })
-
-                v.col("hints", ui.Box { gap: 3.0, h: .Hug }, |mut v| {
-                    v.text("shape-keys", "1  Fern      2  Sierpinski", small_style)
-                    v.text("seed-key", "R  New seed", small_style)
+                v.row("controls", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }, |mut v| {
+                    v.col("play-wrap", ui.Box { w: .Fixed { pt: play_button_w }, h: .Hug }, |mut v| {
+                        ui.kit.button(
+                            mut v,
+                            "play-toggle",
+                            if app.transport.playing { "Pause" } else { "Play" },
+                            ui.kit.ButtonStyle { kind: .Primary, size: .Lg, fill: true },
+                            .Dark,
+                            Msg.PlayPause,
+                        )
+                    })
+                    ui.kit.button(
+                        mut v,
+                        "reset",
+                        "Reset",
+                        ui.kit.ButtonStyle { kind: .Secondary, size: .Lg },
+                        .Dark,
+                        Msg.Reset,
+                    )
+                    v.row("step", ui.Box { w: .Hug, gap: 8.0, h: .Hug, align: .Center }, |mut v| {
+                        ui.kit.button(
+                            mut v,
+                            "step-button",
+                            "Step",
+                            ui.kit.ButtonStyle {
+                                kind: .Secondary,
+                                size: .Lg,
+                                disabled: app.settings.step_error,
+                            },
+                            .Dark,
+                            Msg.Step,
+                        )
+                        v.field(
+                            "step-input",
+                            "Step size in points",
+                            app.settings.step_text,
+                            ui.FieldSpec {
+                                w: .Fixed { pt: 78.0 },
+                                h: .Fixed { pt: 38.0 },
+                                style: step_field_style,
+                            },
+                            |move text| .StepEdited { value: move text },
+                        )
+                        if app.settings.step_error {
+                            v.text("step-error", "whole number", error_style)
+                        } else {
+                            v.text("step-unit", "points", small_style)
+                        }
+                    })
+                    ui.kit.segments(
+                        mut v,
+                        "direction-mode",
+                        ["Forward", "Reverse"],
+                        direction_index(app.settings.direction),
+                        190.0,
+                        .Dark,
+                        |index| .SetDirection { reverse: index == 1u64 },
+                    )
+                    v.space()
+                    v.row("speed", ui.Box { w: .Hug, gap: 8.0, h: .Hug, align: .Center }, |mut v| {
+                        v.text("label", "SPEED", section_style)
+                        ui.kit.slider(
+                            mut v,
+                            "speed-slider",
+                            "Speed",
+                            app.settings.speed.to_f32(),
+                            ui.kit.SliderSpec {
+                                min: MIN_SPEED.to_f32(),
+                                max: MAX_SPEED.to_f32(),
+                                step: SPEED_STEP.to_f32(),
+                                width: 200.0,
+                            },
+                            .Dark,
+                            |value| .SetSpeed { value: value.to_u64() },
+                        )
+                        v.text("value", "${app.settings.speed} points/s", count_style)
+                    })
                 })
             })
         })
-
-        v.stack("stage", ui.Box { w: .Fill, h: .Fill, style: stage_style }, |mut v| {
-            v.tris(mesh)
-        })
-        v.describe_image("${shape_name(app.shape)}, seed ${app.seed}, ${app.points} points")
     })
 }
 
 priv fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match move msg {
-        .SetShape { index } => {
-            app.shape = if index == 0u64 { .Fern } else { .Sierpinski }
-            app.rebuild()
+        .Start => {
+            app.transport.playing = true
+            app.transport.last_frame_ns = 0
+            app.ensure_frame(mut cmds)
         }
-        .SeedEdited { value } => {
-            app.seed_text = value
-            match parse_seed(app.seed_text) {
-                .Some(seed) => {
-                    app.seed = seed
-                    app.seed_error = false
-                    app.rebuild()
+        .Frame => {
+            app.transport.frame_pending = false
+            advance_frame(mut app, std.perf.now_ns())
+            if needs_pump(app) {
+                app.ensure_frame(mut cmds)
+            }
+        }
+        .PlayPause => {
+            if app.transport.playing {
+                app.transport.playing = false
+            } else {
+                let total = app.sim.points
+                match app.settings.direction {
+                    .Forward => {
+                        if app.canvas.progress == total {
+                            app.canvas = blank_canvas(app.sim.model)
+                        }
+                    }
+                    .Reverse => {
+                        if app.canvas.progress == 0 {
+                            app.canvas = full_canvas(app.sim.model)
+                        }
+                    }
+                }
+                app.transport.playing = true
+                app.transport.last_frame_ns = 0
+                app.ensure_frame(mut cmds)
+            }
+        }
+        .Reset => {
+            app.reset_canvas()
+        }
+        .Apply => {
+            if can_apply(app) {
+                app.apply_draft()
+                app.ensure_frame(mut cmds)
+            }
+        }
+        .Step => {
+            if !app.settings.step_error {
+                let target = step_target(
+                    app.canvas.progress,
+                    app.sim.points,
+                    app.settings.step_value,
+                    app.settings.direction,
+                )
+                seek_to(mut app, target)
+            }
+        }
+        .StepEdited { value } => {
+            app.settings.step_text = value
+            match parse_step(app.settings.step_text) {
+                .Some(step) => {
+                    app.settings.step_value = step
+                    app.settings.step_error = false
                 }
                 .None => {
-                    app.seed_error = true
+                    app.settings.step_error = true
+                }
+            }
+        }
+        .Seek { value } => {
+            seek_to(mut app, value)
+        }
+        .SetSpeed { value } => {
+            app.settings.speed = std.num.clamp(value, MIN_SPEED, MAX_SPEED)
+        }
+        .SetDirection { reverse } => {
+            app.settings.direction = if reverse { .Reverse } else { .Forward }
+        }
+        .SetShape { index } => {
+            app.draft.shape = if index == 0u64 { .Fern } else { .Sierpinski }
+        }
+        .SeedEdited { value } => {
+            app.draft.seed_text = value
+            match parse_seed(app.draft.seed_text) {
+                .Some(seed) => {
+                    app.draft.seed = seed
+                    app.draft.seed_error = false
+                }
+                .None => {
+                    app.draft.seed_error = true
                 }
             }
         }
         .NewSeed => {
-            app.seed = app.seed.wrapping_add(1)
-            app.seed_text = "${app.seed}"
-            app.seed_error = false
-            app.rebuild()
+            app.draft.seed = app.draft.seed.wrapping_add(1)
+            app.draft.seed_text = "${app.draft.seed}"
+            app.draft.seed_error = false
         }
         .SetPoints { value } => {
-            app.points = std.num.clamp(value, MIN_POINTS, MAX_POINTS)
-            app.rebuild()
+            app.draft.points = std.num.clamp(value, MIN_POINTS, MAX_POINTS)
         }
     }
     move cmds
 }
 
+priv fn run_window() -> u8 needs { ui.WindowHost } {
+    let sh = ui.Window.open(
+        WINDOW_W,
+        WINDOW_H,
+        "Chaos Garden",
+        ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Standard {},
+    )
+    if !sh.is_open() {
+        return 2u8
+    }
+    defer sh.close()
+    let scene = ui.Scene.new<Msg>(WINDOW_W, WINDOW_H)
+    let app = initial_app()
+    ui.dispatch_with(mut scene, mut app, .Start, draw, on)
+    ui.Window.run_with(mut sh, mut scene, mut app, 16u64, draw, on)
+    0u8
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio } {
     let status = provide { ui.WindowHost } {
-        ui.run("Chaos Garden", WINDOW_W, WINDOW_H, initial_app(), draw, on)
+        run_window()
     }
     if status == 2u8 {
         std.sys.Stdio.eprintln("Chaos Garden could not open a native window. Use it from a graphical session.")

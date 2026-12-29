@@ -1,17 +1,11 @@
 namespace desktop
 
 priv fn test_app() -> App {
-    let shape: desktop.ifs.Shape = .Fern
-    let seed: u64 = 7
-    let points: u64 = 2000
-    App {
-        shape,
-        seed,
-        seed_text: "7",
-        seed_error: false,
-        points,
-        grid: sample(shape, seed, points),
-    }
+    app_with(.Fern, 7, 2000)
+}
+
+priv fn settings_app() -> App {
+    app_with(.Fern, 7, 40_000)
 }
 
 priv fn send(mut app: App, move msg: Msg) {
@@ -23,16 +17,58 @@ priv fn seed_value(text: str) -> Option<u64> {
     parse_seed(text)
 }
 
-test "defaults start on the fern with seed 7 and 200000 points" {
-    let app = initial_app()
-    assert app.shape is .Fern
-    assert app.seed == 7 && app.seed_text == "7" && !app.seed_error
-    assert app.points == 200_000
-    assert app.grid.width == 144 && app.grid.height == 288
-    assert app.grid.peak > 0
+priv fn step_value(text: str) -> Option<u64> {
+    parse_step(text)
 }
 
-test "seed parsing accepts whole numbers and rejects everything else" {
+priv fn assert_clean_canvas(app: App) {
+    let fresh = blank_canvas(app.sim.model)
+    assert app.canvas.progress == fresh.progress
+    assert app.canvas.carry == fresh.carry
+    assert app.canvas.counts == fresh.counts
+    assert app.canvas.glow == fresh.glow
+}
+
+priv fn first_hot_cell(canvas: Canvas) -> Option<u64> {
+    for i in 0..canvas.glow.len() {
+        if canvas.glow[i] > 0.0 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn prefix_counts(app: App, progress: u64) -> Vec<u32> {
+    let counts: Vec<u32> = Vec.filled<u32>(app.sim.model.walk.density.heat.len(), 0)
+    let limit = if progress > app.sim.points { app.sim.points } else { progress }
+    for index in 0..limit {
+        let cell = app.sim.model.walk.cells[index]
+        if cell != desktop.ifs.OFF_GRID {
+            counts[cell.to_u64()] += 1
+        }
+    }
+    counts
+}
+
+test "defaults start paused on the fern with seed 7 and 200000 points" {
+    let app = initial_app()
+    assert app.sim.shape is .Fern
+    assert app.sim.seed == 7 && app.sim.points == 200_000
+    assert app.draft.shape is .Fern
+    assert app.draft.seed == 7 && app.draft.seed_text == "7" && !app.draft.seed_error
+    assert app.draft.points == 200_000
+    assert app.settings.speed == DEFAULT_SPEED
+    assert app.settings.direction is .Forward
+    assert app.settings.step_text == "1000" && app.settings.step_value == STEP_DEFAULT
+    assert !app.settings.step_error
+    assert !app.transport.playing
+    assert app.sim.model.walk.density.width == 144 && app.sim.model.walk.density.height == 288
+    assert app.sim.model.walk.density.peak > 0
+    assert !can_apply(app)
+    assert_clean_canvas(app)
+}
+
+test "seed and step parsing accept whole numbers and reject everything else" {
     match seed_value("42") {
         .Some(value) => assert value == 42,
         .None => assert false,
@@ -45,50 +81,457 @@ test "seed parsing accepts whole numbers and rejects everything else" {
     assert seed_value("-1") is .None
     assert seed_value("4.2") is .None
     assert seed_value("lotus") is .None
+
+    match step_value(" 2500 ") {
+        .Some(value) => assert value == 2_500,
+        .None => assert false,
+    }
+    assert step_value("0") is .None
+    assert step_value("-1") is .None
+    assert step_value("1.5") is .None
+    assert step_value("lotus") is .None
 }
 
-test "seed edits rebuild the walk and reject non-numbers" {
-    let app = test_app()
-    let starting = app.seed
-    let expected = sample(app.shape, starting, app.points)
-    send(mut app, .SeedEdited { value: "lotus" })
-    assert app.seed == starting && app.seed_text == "lotus" && app.seed_error
-    assert app.grid.heat == expected.heat
-
-    send(mut app, .SeedEdited { value: " 42 " })
-    assert app.seed == 42 && app.seed_text == " 42 " && !app.seed_error
-    let rebuilt = sample(app.shape, 42, app.points)
-    assert app.grid.heat == rebuilt.heat
+test "walk keeps point order and reproduces the final density" {
+    let trace = desktop.ifs.walk(.Fern, 7, 2000, 144, 288)
+    assert trace.cells.len() == 2000
+    assert trace.density.width == 144 && trace.density.height == 288
+    assert trace.density.peak > 0
+    let replay: Vec<u32> = Vec.filled<u32>(trace.density.heat.len(), 0)
+    for cell in trace.cells {
+        if cell != desktop.ifs.OFF_GRID {
+            replay[cell.to_u64()] += 1
+        }
+    }
+    assert replay == trace.density.heat
 }
 
-test "new seed advances the walk and clears an invalid field" {
-    let app = test_app()
-    send(mut app, .SeedEdited { value: "lotus" })
-    assert app.seed_error
-    send(mut app, .NewSeed)
-    assert app.seed == 8 && app.seed_text == "8" && !app.seed_error
-    send(mut app, .NewSeed)
-    assert app.seed == 9 && app.seed_text == "9" && !app.seed_error
+test "targets match the current renderer and a full canvas is the target image" {
+    let model = make_model(.Fern, 7, 2000)
+    let palette = desktop.ifs.palette_for(.Fern, 7)
+    for i in 0..model.targets.len() {
+        let expected = ui_color(desktop.ifs.color_for(
+            palette,
+            model.walk.density.heat[i],
+            model.walk.density.peak,
+        ))
+        assert model.targets[i] == expected
+    }
+    let full = full_canvas(model)
+    assert full.progress == 2000
+    assert full.counts == model.walk.density.heat
+    assert full.carry == 0
+    assert !has_glow(full)
+    assert !has_glow(blank_canvas(model))
 }
 
-test "shape changes rebuild the grid and detail changes clamp" {
+test "draft edits do not change the simulation, canvas, or playback" {
     let app = test_app()
+    send(mut app, .SetSpeed { value: 20_000 })
+    send(mut app, .Start)
+    app.transport.last_frame_ns = 1_000_000_000
+    advance_frame(mut app, 1_005_000_000)
+    assert app.canvas.progress == 100 && app.transport.playing
+    let before_heat = app.sim.model.walk.density.heat.clone()
+
     send(mut app, .SetShape { index: 1 })
-    assert app.shape is .Sierpinski
-    assert app.grid.width == 256 && app.grid.height == 226
-    send(mut app, .SetShape { index: 0 })
-    assert app.shape is .Fern
-    assert app.grid.width == 144 && app.grid.height == 288
+    send(mut app, .SeedEdited { value: "42" })
+    send(mut app, .SetPoints { value: 80_000 })
+    assert app.draft.shape is .Sierpinski
+    assert app.draft.seed == 42 && app.draft.seed_text == "42" && !app.draft.seed_error
+    assert app.draft.points == 80_000
+    assert can_apply(app)
 
-    send(mut app, .SetPoints { value: 1 })
-    assert app.points == MIN_POINTS
-    send(mut app, .SetPoints { value: 999_999 })
-    assert app.points == MAX_POINTS
+    assert app.sim.shape is .Fern && app.sim.seed == 7 && app.sim.points == 2000
+    assert app.sim.model.walk.density.heat == before_heat
+    assert app.canvas.progress == 100 && app.transport.playing
 }
 
-test "stage fit keeps both grids inside the stage" {
+test "Apply builds the draft walk, resets Forward, and plays from zero" {
+    let app = settings_app()
+    send(mut app, .SetSpeed { value: 60_000 })
+    send(mut app, .StepEdited { value: "2500" })
+    send(mut app, .Start)
+    app.transport.last_frame_ns = 1_000_000_000
+    advance_frame(mut app, 1_010_000_000)
+    assert app.canvas.progress == 600 && app.transport.playing
+
+    send(mut app, .SetDirection { reverse: true })
+    send(mut app, .SetShape { index: 1 })
+    send(mut app, .SeedEdited { value: "42" })
+    send(mut app, .SetPoints { value: 80_000 })
+    send(mut app, .Apply)
+
+    assert app.sim.shape is .Sierpinski && app.sim.seed == 42 && app.sim.points == 80_000
+    assert app.sim.model.walk.density.width == 256 && app.sim.model.walk.density.height == 226
+    assert app.draft.shape is .Sierpinski && app.draft.seed == 42 && app.draft.points == 80_000
+    assert !can_apply(app)
+    assert app.transport.playing
+    assert_clean_canvas(app)
+    assert app.settings.speed == 60_000
+    assert app.settings.direction is .Forward
+    assert app.settings.step_text == "2500" && app.settings.step_value == 2_500
+    assert !app.settings.step_error
+
+    app.transport.last_frame_ns = 1_000_000_000
+    advance_frame(mut app, 1_005_000_000)
+    assert app.canvas.progress == 300
+    assert app.canvas.counts == prefix_counts(app, 300)
+}
+
+test "Apply is disabled until valid settings differ and after reverting them" {
+    let app = settings_app()
+    assert !can_apply(app)
+
+    send(mut app, .SetShape { index: 1 })
+    assert can_apply(app)
+    send(mut app, .SetShape { index: 0 })
+    assert !can_apply(app)
+
+    send(mut app, .SeedEdited { value: "8" })
+    assert can_apply(app)
+    send(mut app, .SeedEdited { value: "7" })
+    assert !can_apply(app)
+    send(mut app, .SeedEdited { value: " 7 " })
+    assert app.draft.seed == 7 && !app.draft.seed_error
+    assert !can_apply(app)
+
+    send(mut app, .SetPoints { value: 60_000 })
+    assert can_apply(app)
+    send(mut app, .SetPoints { value: 40_000 })
+    assert !can_apply(app)
+
+    send(mut app, .SetShape { index: 1 })
+    send(mut app, .SeedEdited { value: "lotus" })
+    assert app.draft.seed_error && !can_apply(app)
+    send(mut app, .Apply)
+    assert app.sim.shape is .Fern && app.sim.seed == 7 && app.sim.points == 40_000
+    assert app.draft.shape is .Sierpinski
+    assert_clean_canvas(app)
+
+    send(mut app, .SeedEdited { value: "8" })
+    assert can_apply(app)
+    send(mut app, .Apply)
+    assert app.sim.shape is .Sierpinski && app.sim.seed == 8
+    assert !can_apply(app)
+    assert app.transport.playing && app.transport.frame_pending
+}
+
+test "New seed edits only the draft and clears an invalid seed field" {
+    let app = settings_app()
+    send(mut app, .SeedEdited { value: "lotus" })
+    assert app.draft.seed_error
+    send(mut app, .NewSeed)
+    assert app.draft.seed == 8 && app.draft.seed_text == "8" && !app.draft.seed_error
+    assert app.sim.seed == 7
+    assert can_apply(app)
+    send(mut app, .Apply)
+    assert app.sim.seed == 8 && !can_apply(app)
+}
+
+test "detail changes clamp the draft and revert cleanly" {
+    let app = settings_app()
+    send(mut app, .SetPoints { value: 1 })
+    assert app.draft.points == MIN_POINTS
+    assert !can_apply(app)
+    send(mut app, .SetPoints { value: 999_999 })
+    assert app.draft.points == MAX_POINTS
+    assert can_apply(app)
+    assert app.sim.points == 40_000 && app.sim.model.walk.cells.len() == 40_000
+
+    send(mut app, .SetShape { index: 1 })
+    assert can_apply(app)
+    send(mut app, .SetPoints { value: 40_000 })
+    assert can_apply(app)
+    send(mut app, .SetShape { index: 0 })
+    assert !can_apply(app)
+}
+
+test "Step and scan stay on the applied walk while detail is pending" {
+    let app = settings_app()
+    send(mut app, .SetPoints { value: 80_000 })
+    send(mut app, .StepEdited { value: "50000" })
+    send(mut app, .Step)
+    assert app.sim.points == 40_000
+    assert app.canvas.progress == 40_000
+    assert app.canvas.counts == app.sim.model.walk.density.heat
+    assert can_apply(app)
+
+    send(mut app, .Seek { value: 60_000 })
+    assert app.sim.points == 40_000
+    assert app.canvas.progress == 40_000
+    send(mut app, .Apply)
+    assert app.sim.points == 80_000
+    assert app.canvas.progress == 0
+    assert !can_apply(app)
+}
+
+test "palette preview follows valid draft settings and falls back when invalid" {
+    let app = settings_app()
+    assert preview_palette(app) == desktop.ifs.palette_for(.Fern, 7)
+    send(mut app, .SetShape { index: 1 })
+    assert preview_palette(app) == desktop.ifs.palette_for(.Sierpinski, 7)
+    send(mut app, .SeedEdited { value: "8" })
+    assert preview_palette(app) == desktop.ifs.palette_for(.Sierpinski, 8)
+    send(mut app, .SeedEdited { value: "lotus" })
+    assert preview_palette(app) == desktop.ifs.palette_for(.Fern, 7)
+    assert app.sim.shape is .Fern && app.sim.seed == 7
+}
+
+test "a paused walk keeps cooling its flashes" {
+    let app = test_app()
+    send(mut app, .SetSpeed { value: 20_000 })
+    send(mut app, .Start)
+    app.transport.last_frame_ns = 1_000_000_000
+    advance_frame(mut app, 1_010_000_000)
+    assert app.canvas.progress == 200
+    send(mut app, .PlayPause)
+    assert !app.transport.playing
+
+    let .Some(hot) = first_hot_cell(app.canvas) else {
+        assert false
+        return
+    }
+    let before = app.canvas.glow[hot]
+    let progress = app.canvas.progress
+    advance_frame(mut app, app.transport.last_frame_ns + 300_000_000)
+    assert app.canvas.progress == progress
+    assert app.canvas.glow[hot] < before
+    assert has_glow(app.canvas)
+    assert needs_pump(app)
+}
+
+test "start and resume use one in-flight frame timer" {
+    let app = test_app()
+    let first = ui.Cmds.new<Msg>()
+    let started = on(mut app, .Start, move first)
+    assert started.len() == 1
+    assert app.transport.playing && app.transport.frame_pending
+
+    let second = ui.Cmds.new<Msg>()
+    let paused = on(mut app, .PlayPause, move second)
+    assert paused.len() == 0
+    assert !app.transport.playing && app.transport.frame_pending
+
+    let third = ui.Cmds.new<Msg>()
+    let resumed = on(mut app, .PlayPause, move third)
+    assert resumed.len() == 0
+    assert app.transport.playing && app.transport.frame_pending
+}
+
+test "the frame pump keeps cooling while paused and stops when cold" {
+    let app = test_app()
+    send(mut app, .Start)
+    app.transport.last_frame_ns = 1_000_000_000
+    advance_frame(mut app, 1_005_000_000)
+    send(mut app, .PlayPause)
+    assert !app.transport.playing
+
+    let first = ui.Cmds.new<Msg>()
+    let pumping = on(mut app, .Frame, move first)
+    assert pumping.len() == 1
+    assert app.transport.frame_pending
+
+    for i in 0..app.canvas.glow.len() {
+        app.canvas.glow[i] = 0.0
+    }
+    let second = ui.Cmds.new<Msg>()
+    let stopped = on(mut app, .Frame, move second)
+    assert stopped.len() == 0
+    assert !app.transport.frame_pending
+}
+
+test "play resumes a paused walk without resetting its progress" {
+    let app = test_app()
+    send(mut app, .SetSpeed { value: 20_000 })
+    send(mut app, .Start)
+    app.transport.last_frame_ns = 1_000_000_000
+    advance_frame(mut app, 1_005_000_000)
+    let progress = app.canvas.progress
+    send(mut app, .PlayPause)
+    assert !app.transport.playing
+    send(mut app, .PlayPause)
+    assert app.transport.playing && app.canvas.progress == progress
+}
+
+test "Play wraps at an endpoint and reverse starts from the full walk" {
+    let app = test_app()
+    app.canvas = full_canvas(app.sim.model)
+    send(mut app, .PlayPause)
+    assert app.transport.playing
+    assert app.canvas.progress == 0
+    assert_clean_canvas(app)
+
+    send(mut app, .PlayPause)
+    assert !app.transport.playing
+    send(mut app, .SetDirection { reverse: true })
+    send(mut app, .PlayPause)
+    assert app.transport.playing
+    assert app.canvas.progress == 2000
+    assert app.canvas.counts == app.sim.model.walk.density.heat
+    assert !has_glow(app.canvas)
+    assert app.settings.direction is .Reverse
+}
+
+test "frame advancement uses elapsed time and clamps a long frame" {
+    let app = test_app()
+    send(mut app, .SetSpeed { value: 5_000 })
+    send(mut app, .Start)
+    app.transport.last_frame_ns = 1_000_000_000
+    advance_frame(mut app, 1_005_000_000)
+    assert app.canvas.progress == 25
+    advance_frame(mut app, 2_005_000_000)
+    assert app.canvas.progress == 525
+    assert app.transport.playing
+}
+
+test "the finished walk cools to the current target image" {
+    let app = test_app()
+    send(mut app, .SetSpeed { value: 100_000 })
+    send(mut app, .Start)
+    app.transport.last_frame_ns = 1_000_000_000
+    advance_frame(mut app, 1_100_000_000)
+    assert app.canvas.progress == 2000
+    assert !app.transport.playing
+    assert has_glow(app.canvas)
+
+    let base: u64 = 1_100_000_000
+    let step: u64 = 100_000_000
+    let frames: u64 = 20
+    for index in 0..frames {
+        advance_frame(mut app, base + (index + 1) * step)
+    }
+    assert !has_glow(app.canvas)
+    assert app.canvas.counts == app.sim.model.walk.density.heat
+    assert !app.transport.playing
+}
+
+test "Reset clears the canvas and preserves settings and pending draft edits" {
+    let app = settings_app()
+    send(mut app, .SetSpeed { value: 60_000 })
+    send(mut app, .StepEdited { value: "2500" })
+    send(mut app, .Start)
+    app.transport.last_frame_ns = 1_000_000_000
+    advance_frame(mut app, 1_005_000_000)
+    assert app.canvas.progress > 0
+
+    send(mut app, .SetShape { index: 1 })
+    send(mut app, .SetDirection { reverse: true })
+    send(mut app, .SetSpeed { value: 70_000 })
+    send(mut app, .Reset)
+    assert !app.transport.playing
+    assert app.settings.speed == 70_000
+    assert app.settings.direction is .Reverse
+    assert app.settings.step_value == 2_500
+    assert app.draft.shape is .Sierpinski
+    assert app.sim.shape is .Fern
+    assert can_apply(app)
+    assert_clean_canvas(app)
+}
+
+test "seek moves prefix counts, clears flashes, pauses, and clamps" {
+    let app = settings_app()
+    send(mut app, .SetSpeed { value: 20_000 })
+    send(mut app, .Start)
+    app.transport.last_frame_ns = 1_000_000_000
+    advance_frame(mut app, 1_010_000_000)
+    assert app.canvas.progress == 200 && app.transport.playing && has_glow(app.canvas)
+
+    send(mut app, .Seek { value: 12_000 })
+    assert !app.transport.playing
+    assert app.canvas.progress == 12_000
+    assert app.canvas.counts == prefix_counts(app, 12_000)
+    assert app.canvas.carry == 0
+    assert !has_glow(app.canvas)
+
+    send(mut app, .Seek { value: 3_000 })
+    assert app.canvas.progress == 3_000 && app.canvas.counts == prefix_counts(app, 3_000)
+    assert !has_glow(app.canvas)
+
+    send(mut app, .Seek { value: 999_999 })
+    assert app.canvas.progress == app.sim.points
+    assert app.canvas.counts == app.sim.model.walk.density.heat
+    assert !has_glow(app.canvas)
+
+    send(mut app, .Seek { value: 0 })
+    assert app.canvas.progress == 0
+    assert app.canvas.counts == Vec.filled<u32>(app.sim.model.walk.density.heat.len(), 0)
+    assert !has_glow(app.canvas)
+}
+
+test "Step advances by an absolute point count, pauses, and clamps" {
+    let app = settings_app()
+    send(mut app, .SetSpeed { value: 20_000 })
+    send(mut app, .StepEdited { value: " 2500 " })
+    assert app.settings.step_text == " 2500 " && app.settings.step_value == 2_500
+    send(mut app, .Start)
+    app.transport.last_frame_ns = 1_000_000_000
+    advance_frame(mut app, 1_005_000_000)
+    assert app.canvas.progress == 100 && app.transport.playing && has_glow(app.canvas)
+
+    send(mut app, .Step)
+    assert !app.transport.playing
+    assert app.canvas.progress == 2_600
+    assert app.canvas.counts == prefix_counts(app, 2_600)
+    assert !has_glow(app.canvas)
+
+    send(mut app, .SetDirection { reverse: true })
+    send(mut app, .Step)
+    assert app.canvas.progress == 100
+    assert app.canvas.counts == prefix_counts(app, 100)
+    assert !has_glow(app.canvas)
+
+    send(mut app, .Step)
+    assert app.canvas.progress == 0
+    assert app.canvas.counts == prefix_counts(app, 0)
+    assert !has_glow(app.canvas)
+    send(mut app, .Step)
+    assert app.canvas.progress == 0
+
+    send(mut app, .SetDirection { reverse: false })
+    send(mut app, .StepEdited { value: "999999" })
+    send(mut app, .Step)
+    assert app.canvas.progress == app.sim.points
+    assert app.canvas.counts == app.sim.model.walk.density.heat
+    assert !has_glow(app.canvas)
+}
+
+test "invalid Step text disables Step and keeps the last valid amount" {
+    let app = settings_app()
+    send(mut app, .StepEdited { value: " 2500 " })
+    assert app.settings.step_value == 2_500 && !app.settings.step_error
+
+    send(mut app, .StepEdited { value: "0" })
+    assert app.settings.step_error && app.settings.step_value == 2_500
+    send(mut app, .Step)
+    assert app.canvas.progress == 0
+
+    send(mut app, .StepEdited { value: "abc" })
+    assert app.settings.step_error && app.settings.step_value == 2_500
+    send(mut app, .StepEdited { value: "1.5" })
+    assert app.settings.step_error && app.settings.step_value == 2_500
+
+    send(mut app, .StepEdited { value: " 3 " })
+    assert !app.settings.step_error && app.settings.step_value == 3
+    send(mut app, .Step)
+    assert app.canvas.progress == 3
+    assert app.canvas.counts == prefix_counts(app, 3)
+}
+
+test "initial Start queues one frame timer" {
+    let w = ui.Scene.open<Msg>(64, WINDOW_W, WINDOW_H)
+    let app = test_app()
+    ui.dispatch_with(mut w, mut app, .Start, draw, on)
+    assert app.transport.playing && app.transport.frame_pending
+    match w.next_deadline_ns() {
+        .Some(_) => (),
+        .None => assert false,
+    }
+}
+
+test "stage fit keeps both grids inside the reduced stage" {
     let stage_w = WINDOW_W - ROOT_PAD * 2.0 - SIDEBAR_W - GAP
-    let stage_h = WINDOW_H - ROOT_PAD * 2.0
+    let stage_h = WINDOW_H - BAR_HEIGHT - ROOT_PAD - WORKSPACE_BOTTOM
     let fern = grid_size(.Fern)
     let (fern_x, fern_y, fern_scale) = stage_fit(fern.0, fern.1, stage_w, stage_h)
     assert fern_scale > 0.0
@@ -104,37 +547,198 @@ test "stage fit keeps both grids inside the stage" {
     assert triangle_y + triangle.1.to_f32() * triangle_scale <= stage_h + 0.001
 }
 
-test "mesh draws two triangles per occupied cell and skips empty cells" {
-    let heat: Vec<u32> = Vec.filled<u32>(3, 0)
-    heat[1] = 5
-    let grid = desktop.ifs.Density { width: 3, height: 1, heat, peak: 5 }
-    let palette = desktop.ifs.palette_for(.Fern, 7)
-    assert mesh_for(grid, palette, 300.0, 160.0).len() == 2
+test "mesh draws two triangles per occupied cell and cools toward the target color" {
+    let counts: Vec<u32> = Vec.filled<u32>(3, 0)
+    counts[1] = 5
+    let glow: Vec<f32> = Vec.filled<f32>(3, 0.0)
+    let targets: Vec<ui.Color> = [
+        ui.Color.srgb(10, 20, 30, 1.0),
+        ui.Color.srgb(80, 160, 90, 1.0),
+        ui.Color.srgb(200, 180, 70, 1.0),
+    ]
+    assert mesh_for(3, 1, counts, glow, targets, 300.0, 160.0).len() == 2
+    assert flash_ink(targets[1], 0.0) == targets[1]
+    assert flash_ink(targets[1], 1.0) != targets[1]
 
-    let empty_heat: Vec<u32> = Vec.filled<u32>(3, 0)
-    let empty = desktop.ifs.Density { width: 3, height: 1, heat: empty_heat, peak: 0 }
-    assert mesh_for(empty, palette, 300.0, 160.0).len() == 0
+    let empty: Vec<u32> = Vec.filled<u32>(3, 0)
+    assert mesh_for(3, 1, empty, glow, targets, 300.0, 160.0).len() == 0
 }
 
-test "headless window responds to the shape shortcut and new seed button" {
+test "headless Apply button enables for draft changes, reverts, and applies" {
     let w = ui.Scene.open<Msg>(64, WINDOW_W, WINDOW_H)
     let sh = ui.Window.headless(.Dark)
     let app = test_app()
     let text = ui.OutlineText {}
     let _ = w.step_with(app, mut sh, text, draw)
 
-    w.input_with(mut app, .Key { key: .Char { ch: '2' }, mods: ui.Mods {} }, draw, on)
-    let _ = w.step_with(app, mut sh, text, draw)
-    assert app.shape is .Sierpinski
-    assert app.grid.width == 256 && app.grid.height == 226
+    let apply = ui.key("root").child("workspace").child("sidebar").child("sidebar-inner").child("apply")
+    let new_seed = ui.key("root").child("workspace").child("sidebar").child("sidebar-inner").child("seed").child("seed-row").child("new-seed")
 
-    let button = ui.key("root").child("sidebar").child("sidebar-inner").child("seed").child("seed-row").child("new-seed")
-    let .Some(node) = w.a11y.node(button) else {
+    let .Some(disabled) = w.a11y.node(apply) else {
         assert false
         return
     }
-    assert node.role is .Button
-    let before = app.seed
-    w.input_with(mut app, .Activate { id: button }, draw, on)
-    assert app.seed == before + 1 && app.seed_text == "${before + 1}" && !app.seed_error
+    assert (disabled.flags & ui.DISABLED) != 0u8
+
+    w.input_with(mut app, .Key { key: .Char { ch: '2' }, mods: ui.Mods {} }, draw, on)
+    let _ = w.step_with(app, mut sh, text, draw)
+    assert app.draft.shape is .Sierpinski && app.sim.shape is .Fern
+    let .Some(enabled) = w.a11y.node(apply) else {
+        assert false
+        return
+    }
+    assert enabled.role is .Button && (enabled.flags & ui.DISABLED) == 0u8
+
+    w.input_with(mut app, .Key { key: .Char { ch: '1' }, mods: ui.Mods {} }, draw, on)
+    let _ = w.step_with(app, mut sh, text, draw)
+    let .Some(reverted) = w.a11y.node(apply) else {
+        assert false
+        return
+    }
+    assert (reverted.flags & ui.DISABLED) != 0u8
+
+    w.input_with(mut app, .Key { key: .Char { ch: '2' }, mods: ui.Mods {} }, draw, on)
+    let _ = w.step_with(app, mut sh, text, draw)
+    let .Some(seed_node) = w.a11y.node(new_seed) else {
+        assert false
+        return
+    }
+    assert seed_node.role is .Button
+    w.input_with(mut app, .Activate { id: new_seed }, draw, on)
+    let _ = w.step_with(app, mut sh, text, draw)
+    assert app.draft.seed == 8 && app.sim.seed == 7 && app.draft.seed_text == "8"
+    let .Some(ready) = w.a11y.node(apply) else {
+        assert false
+        return
+    }
+    assert (ready.flags & ui.DISABLED) == 0u8
+    w.input_with(mut app, .Activate { id: apply }, draw, on)
+    let _ = w.step_with(app, mut sh, text, draw)
+    assert app.sim.shape is .Sierpinski && app.sim.seed == 8
+    assert app.draft.shape is .Sierpinski && app.draft.seed == 8
+    assert app.transport.playing && !has_glow(app.canvas) && app.canvas.progress == 0
+    let .Some(applied) = w.a11y.node(apply) else {
+        assert false
+        return
+    }
+    assert (applied.flags & ui.DISABLED) != 0u8
+}
+
+test "headless playback bar drives the walk, Step, scan, and speed" {
+    let w = ui.Scene.open<Msg>(64, WINDOW_W, WINDOW_H)
+    let sh = ui.Window.headless(.Dark)
+    let app = test_app()
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, draw)
+
+    let bar = ui.key("root").child("transport").child("transport-inner")
+    let controls = bar.child("controls")
+    let play = controls.child("play-wrap").child("play-toggle")
+    let reset = controls.child("reset")
+    let step_btn = controls.child("step").child("step-button")
+    let step_input = controls.child("step").child("step-input")
+    let reverse = controls.child("direction-mode").child("items").child("Reverse")
+    let speed = controls.child("speed").child("speed-slider").child("action")
+    let scan = bar.child("scan-row").child("scan-bar").child("action")
+    let scan_root = bar.child("scan-row").child("scan-bar")
+
+    let .Some(play_node) = w.a11y.node(play) else {
+        assert false
+        return
+    }
+    assert play_node.role is .Button
+    let .Some(play_ix) = w.slab.shown.find(play) else {
+        assert false
+        return
+    }
+    let play_width = w.slab.shown.presented[play_ix].w
+    let .Some(step_node) = w.a11y.node(step_btn) else {
+        assert false
+        return
+    }
+    assert step_node.role is .Button
+    let .Some(field_node) = w.a11y.node(step_input) else {
+        assert false
+        return
+    }
+    assert field_node.role is .TextField
+
+    w.input_with(mut app, .Activate { id: play }, draw, on)
+    let _ = w.step_with(app, mut sh, text, draw)
+    assert app.transport.playing
+    let .Some(playing_ix) = w.slab.shown.find(play) else {
+        assert false
+        return
+    }
+    assert w.slab.shown.presented[playing_ix].w == play_width
+    w.input_with(mut app, .Activate { id: play }, draw, on)
+    let _ = w.step_with(app, mut sh, text, draw)
+    assert !app.transport.playing
+
+    w.input_with(mut app, .Activate { id: step_btn }, draw, on)
+    let _ = w.step_with(app, mut sh, text, draw)
+    assert app.canvas.progress == 1000
+    assert !app.transport.playing && !has_glow(app.canvas)
+    assert app.canvas.counts == prefix_counts(app, 1000)
+
+    w.input_with(mut app, .Activate { id: reverse }, draw, on)
+    w.input_with(mut app, .Activate { id: step_btn }, draw, on)
+    let _ = w.step_with(app, mut sh, text, draw)
+    assert app.settings.direction is .Reverse && app.canvas.progress == 0
+
+    w.input_with(mut app, .Focus { id: scan }, draw, on)
+    let _ = w.step_with(app, mut sh, text, draw)
+    w.input_with(mut app, .Key { key: .End }, draw, on)
+    let _ = w.step_with(app, mut sh, text, draw)
+    assert app.canvas.progress == app.sim.points && !app.transport.playing
+    assert !has_glow(app.canvas)
+    w.input_with(mut app, .Key { key: .Home }, draw, on)
+    let _ = w.step_with(app, mut sh, text, draw)
+    assert app.canvas.progress == 0
+    let .Some(scan_ix) = w.slab.shown.find(scan_root) else {
+        assert false
+        return
+    }
+    let scan_rect = w.slab.shown.presented[scan_ix]
+    let scan_y = scan_rect.y + scan_rect.h * 0.5
+    w.input_with(mut app, .Down { x: scan_rect.x + scan_rect.w * 0.25, y: scan_y }, draw, on)
+    w.input_with(mut app, .Move { x: scan_rect.x + scan_rect.w * 0.75, y: scan_y }, draw, on)
+    w.input_with(mut app, .Up { x: scan_rect.x + scan_rect.w * 0.75, y: scan_y }, draw, on)
+    let _ = w.step_with(app, mut sh, text, draw)
+    assert app.canvas.progress > 1000 && !app.transport.playing
+
+    w.input_with(mut app, .Focus { id: speed }, draw, on)
+    let _ = w.step_with(app, mut sh, text, draw)
+    w.input_with(mut app, .Key { key: .End }, draw, on)
+    let _ = w.step_with(app, mut sh, text, draw)
+    assert app.settings.speed == MAX_SPEED
+    w.input_with(mut app, .Key { key: .Home }, draw, on)
+    let _ = w.step_with(app, mut sh, text, draw)
+    assert app.settings.speed == MIN_SPEED
+
+    send(mut app, .StepEdited { value: "0" })
+    w.input_with(mut app, .Activate { id: reset }, draw, on)
+    let _ = w.step_with(app, mut sh, text, draw)
+    assert app.settings.step_error
+    let .Some(disabled_step) = w.a11y.node(step_btn) else {
+        assert false
+        return
+    }
+    assert (disabled_step.flags & ui.DISABLED) != 0u8
+    send(mut app, .StepEdited { value: "1500" })
+    w.input_with(mut app, .Activate { id: reset }, draw, on)
+    let _ = w.step_with(app, mut sh, text, draw)
+    assert !app.settings.step_error && app.settings.step_value == 1500
+    let .Some(enabled_step) = w.a11y.node(step_btn) else {
+        assert false
+        return
+    }
+    assert (enabled_step.flags & ui.DISABLED) == 0u8
+
+    app.canvas = full_canvas(app.sim.model)
+    app.transport.playing = true
+    w.input_with(mut app, .Activate { id: reset }, draw, on)
+    let _ = w.step_with(app, mut sh, text, draw)
+    assert !app.transport.playing
+    assert_clean_canvas(app)
 }

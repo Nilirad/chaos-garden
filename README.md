@@ -41,18 +41,52 @@ The launcher forwards other Blood commands to the same shell:
 
 ### Controls
 
+The sidebar holds the simulation settings. Changes stay pending until Apply:
+
 | Input | Effect |
 |---|---|
-| `Fern` / `Sierpinski` or `1` / `2` | Choose the attractor |
-| Seed field | Type a whole number for the point walk and palette |
-| `New seed` or `R` | Advance the seed by one |
-| Detail slider | Set points from 40,000 to 400,000 in steps of 20,000 |
+| `Fern` / `Sierpinski` or `1` / `2` | Choose the draft attractor |
+| Seed field | Type a whole number for the draft walk and palette |
+| `New seed` or `R` | Advance the draft seed by one |
+| Detail slider | Set draft points from 40,000 to 400,000 in steps of 20,000 |
+| `Apply` | Build the new walk from the pending settings, start it from the beginning, and set direction to Forward; disabled until valid settings differ from the applied walk |
 
-The window starts on the fern with seed 7 and 200,000 points. Invalid seed text
-shows "Enter a whole number" and keeps the previous walk. Changing the shape,
-seed, or detail resamples the grid and recolors the mesh from the seed's palette.
-The window draws a still image; this pass has no animation, pan or zoom, save, or
-export.
+The bottom bar holds the playback controls:
+
+| Input | Effect |
+|---|---|
+| `Play` / `Pause` | Start or stop the point walk; flashes keep cooling while paused |
+| `Reset` | Clear the canvas and pause the applied walk; pending settings and animation settings stay |
+| `Step` | Move the playhead by the point count in its field, in the selected direction |
+| Step field | Whole number of points; default 1,000 |
+| `Forward` / `Reverse` | Choose the direction of the walk and Step; Apply resets it to Forward |
+| Speed slider | Set playback speed from 5,000 to 100,000 points per second in steps of 5,000 |
+| Scan bar | Drag or use the keyboard to move the playhead through the applied walk |
+
+The window starts on the fern with seed 7 and 200,000 points, then plays that walk
+from an empty canvas. Each new point makes its cell flash near white, then the
+flash cools to the cell's final color. Pause stops the walk, not the cooling.
+
+Invalid seed text shows "Enter a whole number" and keeps the previous walk.
+Changing shape, seed, or detail only edits the draft; the applied walk and its
+playback keep running. Palette swatches preview the draft palette when the seed
+is valid. Apply becomes available only when the valid draft differs from the
+applied walk, and it is disabled again when the values return to the applied
+ones. Applying builds the new walk, replaces the canvas with a blank one, sets
+direction to Forward, and starts playing from the beginning. Speed and Step keep
+their current values.
+
+Step and the scan bar are clean seeks. Moving either one pauses the walk, adjusts
+the cell counts to the new point count, and clears active flashes. Step clamps at
+both ends and does not wrap. The scan bar seeks to an absolute point count. The
+Step button is disabled while its field is invalid.
+Pressing Play at the end of the current direction restarts from the other end.
+On a blank canvas, Play in Reverse first loads the completed walk and rewinds it.
+Reset clears the canvas without rebuilding the applied walk and also leaves it
+paused. The Step field and the existing `1`, `2`, and `R` shortcuts remain in the
+window; the shortcut hint rows were removed from the sidebar.
+
+The window has no pan or zoom, save, or export.
 
 ### Build notes
 
@@ -126,9 +160,18 @@ once. The renderer has no access to the terminal, which keeps the drawing logic
 easy to test.
 
 The desktop window samples a 144 by 288 grid for the fern or a 256 by 226 grid
-for the triangle. It draws two triangles for every occupied cell and leaves empty
-cells transparent. It rebuilds the mesh when the shape, seed, or point count
-changes.
+for the triangle. It records the cell visited by each plotted point and draws two
+triangles for every occupied cell, leaving empty cells transparent. Each cell's
+target color is its final color in the completed walk. The sidebar edits a draft;
+Apply builds a new simulation from it. The stage and playback use the applied
+simulation. Playback adds or removes points on a 33 ms frame timer. A hit sets
+that cell's glow, which blends its target color toward white until the flash
+fades. Pausing stops only the point walk, so flashes continue to cool. Reset and
+Apply replace the canvas state; Reset keeps the applied walk and pauses it, while
+Apply builds a new walk and plays it from the beginning in the Forward direction.
+Step and the scan bar seek by adjusting the point prefix and clearing flashes.
+Playback speed, direction, and the Step field live in separate settings. The
+frame timer stops once the walk is paused and every flash has faded.
 
 ## Project layout
 
@@ -236,9 +279,10 @@ Desktop package, through the launcher:
 ./garden-ui build desktop.main -o /tmp/chaos-garden-ui
 ```
 
-The desktop tests exercise the state transitions, the stage fit, the triangle
-mesh, and a headless UI scene. The window screenshot was captured under X11 with
-a software Vulkan driver.
+The desktop tests exercise point ordering, target colors, draft and Apply state,
+Step and scan seeks, playback timing, cooling while paused, clean resets, the
+stage fit, the triangle mesh, and the headless UI controls. The window
+screenshot was captured under X11 with a software Vulkan driver.
 
 The terminal program lives in [src/garden.blood](src/garden.blood) and
 [src/garden_ifs.blood](src/garden_ifs.blood). The native window lives in

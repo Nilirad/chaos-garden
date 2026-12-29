@@ -48,6 +48,15 @@ pub struct Density {
     pub peak: u32,
 }
 
+/// One plotted point's cell, or `OFF_GRID` when the point falls outside the view.
+pub const OFF_GRID: u32 = std.u32.MAX
+
+/// The final density plus the cell visited by each plotted point in walk order.
+pub struct Walk {
+    pub density: Density,
+    pub cells: Vec<u32>,
+}
+
 @derive(Copy)
 priv struct Point {
     x: f64,
@@ -212,22 +221,24 @@ priv fn fit(bounds: Bounds, width: u64, height: u64) -> Bounds {
     }
 }
 
-priv fn Density.plot(mut density: Density, point: Point, view: Bounds) {
+priv fn Density.plot(mut density: Density, point: Point, view: Bounds) -> Option<u32> {
     let unit_x = (point.x - view.min_x) / (view.max_x - view.min_x)
     let unit_y = (view.max_y - point.y) / (view.max_y - view.min_y)
     if unit_x < 0.0 || unit_x >= 1.0 || unit_y < 0.0 || unit_y >= 1.0 {
-        return
+        return .None
     }
     let dot_x = (unit_x * density.width.to_f64()).to_u64()
     let dot_y = (unit_y * density.height.to_f64()).to_u64()
     if dot_x >= density.width || dot_y >= density.height {
-        return
+        return .None
     }
-    density.heat[dot_y * density.width + dot_x] += 1
+    let cell = dot_y * density.width + dot_x
+    density.heat[cell] += 1
+    .Some(cell.to_u32())
 }
 
-/// Run the chaos game into a grid of the requested size.
-pub fn density(shape: Shape, seed: u64, points: u64, width: u64, height: u64) -> Density
+/// Run the chaos game and retain the cell visited by every plotted point.
+pub fn walk(shape: Shape, seed: u64, points: u64, width: u64, height: u64) -> Walk
     requires width > 0 && height > 0 {
     let maps = shape_maps(shape)
     let total = total_weight(maps)
@@ -240,12 +251,16 @@ pub fn density(shape: Shape, seed: u64, points: u64, width: u64, height: u64) ->
     }
     let rng = std.rand.seeded(seed)
     let point = Point { x: 0.0, y: 0.0 }
+    let cells: Vec<u32> = []
     for _ in 0..SETTLE {
         point = advance(point, maps, mut rng, total)
     }
     for _ in 0..points {
         point = advance(point, maps, mut rng, total)
-        grid.plot(point, view)
+        match grid.plot(point, view) {
+            .Some(cell) => cells.push(cell),
+            .None => cells.push(OFF_GRID),
+        }
     }
     let peak: u32 = 0
     for i in 0..grid.heat.len() {
@@ -254,7 +269,7 @@ pub fn density(shape: Shape, seed: u64, points: u64, width: u64, height: u64) ->
         }
     }
     grid.peak = peak
-    grid
+    Walk { density: grid, cells }
 }
 
 fn mix_channel(dark: u8, light: u8, amount: f64) -> u8 {
