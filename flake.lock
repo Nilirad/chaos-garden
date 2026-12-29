@@ -5,14 +5,17 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1798481200,
-        "narHash": "sha256-dUcgIZ3dDvnkrgJiUV/YHgYnMSQQpDLsYGvvP25haoQ=",
-        "path": "/home/nilirad/dev/flakes/blood",
-        "type": "path"
+        "lastModified": 1798545472,
+        "narHash": "sha256-aJQeh9F5XjQkx4CbxcO196IkybqalmXr6R+oaF+57BM=",
+        "owner": "Nilirad",
+        "repo": "blood-flake",
+        "rev": "a8e9bbbcc949c3e5be5585a145d5e255e021f430",
+        "type": "github"
       },
       "original": {
-        "path": "/home/nilirad/dev/flakes/blood",
-        "type": "path"
+        "owner": "Nilirad",
+        "repo": "blood-flake",
+        "type": "github"
       }
     },
     "nixpkgs": {

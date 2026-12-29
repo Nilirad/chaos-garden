@@ -103,10 +103,10 @@ headers outside that prefix. `tools/ui.nix` builds a `BLOOD_CC` wrapper that
 copies the required headers into one prefix and links the UI libraries. The local
 flake imports that file and keeps the rest of the Blood devshell.
 
-The flake targets x86_64 Linux and points its Blood input at
-`/home/nilirad/dev/flakes/blood`; update that path if the checkout moves. Nix
-flakes read tracked files, so keep `flake.nix`, `flake.lock`, and `tools/ui.nix`
-committed. The environment uses the host Vulkan drivers in
+The flake targets x86_64 Linux and takes its Blood input from
+`github:Nilirad/blood-flake`. Nix flakes read tracked files, so keep
+`flake.nix`, `flake.lock`, and `tools/ui.nix` committed. The environment uses
+the host Vulkan drivers in
 `/run/opengl-driver/share/vulkan/icd.d` when no `VK_ICD_FILENAMES` or
 `VK_DRIVER_FILES` is set, and falls back to Mesa's drivers otherwise. Set either
 variable before `./garden-ui` to choose a driver.

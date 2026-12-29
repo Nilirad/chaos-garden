@@ -1,7 +1,7 @@
 {
   description = "Chaos Garden with the Blood UI build dependencies";
 
-  inputs.blood.url = "path:/home/nilirad/dev/flakes/blood";
+  inputs.blood.url = "github:Nilirad/blood-flake";
 
   outputs = { self, blood }:
     let

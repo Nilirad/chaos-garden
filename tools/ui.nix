@@ -1,4 +1,4 @@
-{ bloodFlake ? builtins.getFlake "/home/nilirad/dev/flakes/blood" }:
+{ bloodFlake ? builtins.getFlake "github:Nilirad/blood-flake" }:
 
 let
   pkgs = import bloodFlake.inputs.nixpkgs { system = "x86_64-linux"; };
