@@ -18,25 +18,23 @@ Both render a Barnsley fern and a Sierpinski triangle.
 From the repository root:
 
 ```sh
-./garden-ui
+blood run
 ```
 
-The project's local flake takes the Blood flake as input and adds the UI
+The project flake takes the Blood flake as input and adds the UI
 toolchain. Direnv loads it through `.envrc`; it can also be entered with
 `nix develop`. The environment supplies Blood, the native UI libraries, the
 compiler wrapper needed for the C host, and Vulkan drivers for headless or
 software use. The window needs a graphical session with a working Vulkan driver.
 
-The launcher enters the local flake if the devshell is not active. In an active
-devshell, `cd desktop && blood run` opens the same window.
-
-The launcher forwards other Blood commands to the same shell:
+The root package is the desktop window, so `blood run` starts it when the
+devshell is active. Other Blood commands also run from the repository root:
 
 ```sh
-./garden-ui check
-./garden-ui test
-./garden-ui lint
-./garden-ui build desktop.main -o /tmp/chaos-garden-ui
+blood check
+blood test
+blood lint
+blood build desktop.main -o /tmp/chaos-garden-ui
 ```
 
 ### Controls
@@ -90,18 +88,16 @@ The window has no pan or zoom, save, or export.
 
 ### Build notes
 
-The terminal package has no native dependencies. The desktop package depends on
-the `ui` package and its C host, so it lives in `desktop/` as a separate package.
-Blood dependencies apply to a whole package; keeping the window separate keeps
-the terminal package free of native dependencies. Both packages contain the
-attractor definitions, so keep `src/garden_ifs.blood` and
-`desktop/src/ifs.blood` in sync.
+The repository root is the desktop package. It depends on the `ui` package and
+its C host. The terminal renderer is a separate package under `terminal/` with
+no native dependencies. Both packages contain the attractor definitions, so
+keep `src/ifs.blood` and `terminal/src/garden_ifs.blood` in sync.
 
 Blood's native-link check permits dependency headers only under the package root,
 the compiler prefix, or selected system directories. Nix Clang resolves its own
 headers outside that prefix. `tools/ui.nix` builds a `BLOOD_CC` wrapper that
-copies the required headers into one prefix and links the UI libraries. The local
-flake imports that file and keeps the rest of the Blood devshell.
+copies the required headers into one prefix and links the UI libraries. The
+project flake imports that file and keeps the rest of the Blood devshell.
 
 The flake targets x86_64 Linux and takes its Blood input from
 `github:Nilirad/blood-flake`. Nix flakes read tracked files, so keep
@@ -109,13 +105,14 @@ The flake targets x86_64 Linux and takes its Blood input from
 the host Vulkan drivers in
 `/run/opengl-driver/share/vulkan/icd.d` when no `VK_ICD_FILENAMES` or
 `VK_DRIVER_FILES` is set, and falls back to Mesa's drivers otherwise. Set either
-variable before `./garden-ui` to choose a driver.
+variable before `blood run` to choose a driver.
 
 ## Terminal renderer
 
-From the repository root:
+From the terminal package:
 
 ```sh
+cd terminal
 blood run
 blood run -- --shape sierpinski
 blood run garden.main -- --shape fern --seed 42 --width 80 --height 50
@@ -177,16 +174,18 @@ frame timer stops once the walk is paused and every flash has faded.
 
 | Path | Role |
 |---|---|
-| `src/garden.blood` | Terminal entry, CLI, and braille renderer |
-| `src/garden_ifs.blood` | Attractor definitions and sampling for the terminal package |
-| `src/garden_tests.blood` | Terminal tests |
-| `desktop/src/desktop.blood` | Native window, state, mesh, and event handling |
-| `desktop/src/ifs.blood` | Attractor definitions and sampling for the desktop package |
-| `desktop/src/desktop_tests.blood` | Headless UI and mesh tests |
+| `package.blood` | Desktop package manifest |
+| `package.lock` | Desktop package dependency lock |
+| `src/desktop.blood` | Native window, state, mesh, and event handling |
+| `src/ifs.blood` | Attractor definitions and sampling for the desktop package |
+| `src/desktop_tests.blood` | Desktop tests |
+| `terminal/package.blood` | Terminal package manifest |
+| `terminal/src/garden.blood` | Terminal entry, CLI, and braille renderer |
+| `terminal/src/garden_ifs.blood` | Attractor definitions and sampling for the terminal package |
+| `terminal/src/garden_tests.blood` | Terminal tests |
 | `flake.nix` | Local devshell: the Blood devshell plus the UI toolchain |
 | `flake.lock` | Pinned Blood flake input and its nixpkgs pin |
 | `tools/ui.nix` | UI toolchain and `BLOOD_CC` wrapper imported by the flake |
-| `garden-ui` | UI launcher; uses the active devshell or enters the local flake |
 | `docs/chaos-garden-ui.png` | Window screenshot |
 
 ## Plain output
@@ -261,22 +260,23 @@ The triangle with `--shape sierpinski --seed 7 --mono`:
 
 ## Checks
 
-Terminal package:
+Desktop package (the repository root):
 
 ```sh
 blood check
 blood test
 blood lint
-blood build garden.main -o /tmp/chaos-garden
+blood build desktop.main -o /tmp/chaos-garden-ui
 ```
 
-Desktop package, through the launcher:
+Terminal package:
 
 ```sh
-./garden-ui check
-./garden-ui test
-./garden-ui lint
-./garden-ui build desktop.main -o /tmp/chaos-garden-ui
+cd terminal
+blood check
+blood test
+blood lint
+blood build garden.main -o /tmp/chaos-garden
 ```
 
 The desktop tests exercise point ordering, target colors, draft and Apply state,
@@ -284,9 +284,9 @@ Step and scan seeks, playback timing, cooling while paused, clean resets, the
 stage fit, the triangle mesh, and the headless UI controls. The window
 screenshot was captured under X11 with a software Vulkan driver.
 
-The terminal program lives in [src/garden.blood](src/garden.blood) and
-[src/garden_ifs.blood](src/garden_ifs.blood). The native window lives in
-[desktop/src/desktop.blood](desktop/src/desktop.blood) and
-[desktop/src/ifs.blood](desktop/src/ifs.blood). The terminal manifest grants only
-environment and standard-output access; the desktop manifest adds the `ui`
-dependency and the native callback allowance.
+The terminal program lives in [terminal/src/garden.blood](terminal/src/garden.blood)
+and [terminal/src/garden_ifs.blood](terminal/src/garden_ifs.blood). The native
+window lives in [src/desktop.blood](src/desktop.blood) and
+[src/ifs.blood](src/ifs.blood). The terminal manifest grants only environment and
+standard-output access; the root desktop manifest adds the `ui` dependency and
+the native callback allowance.

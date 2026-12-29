@@ -1,7 +1,7 @@
 /// Attractor definitions and sampling for the desktop renderer.
 ///
-/// This mirrors `src/garden_ifs.blood`. The terminal and window programs live in
-/// separate packages so the terminal package does not need native UI libraries.
+/// This mirrors `terminal/src/garden_ifs.blood`. The terminal package lives
+/// under `terminal/` so it does not need native UI libraries.
 namespace desktop.ifs
 
 @derive(Copy, Eq)

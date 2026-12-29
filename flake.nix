@@ -18,7 +18,6 @@
           BLOOD_CC = ui.BLOOD_CC;
           BLOOD_SKILL_DIR = base.BLOOD_SKILL_DIR;
           LD_LIBRARY_PATH = ui.LD_LIBRARY_PATH;
-          CHAOS_GARDEN_DEV_SHELL = "1";
         };
         shellHook = (base.shellHook or "") + "\n" + (ui.shellHook or "");
       };
