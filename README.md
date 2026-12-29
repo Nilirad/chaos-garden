@@ -1,5 +1,9 @@
 # Chaos Garden
 
+> [!NOTE]
+> **AI authorship:** An AI coding agent wrote this repository. Human authorship is
+> limited to instructing and steering the agent.
+
 Chaos Garden is a Blood program that draws fractals from a chaotic point walk. It
 repeatedly pushes a point through a weighted set of affine maps and plots where
 it lands. Enough points reveal the attractor.
@@ -290,3 +294,14 @@ window lives in [src/desktop.blood](src/desktop.blood) and
 [src/ifs.blood](src/ifs.blood). The terminal manifest grants only environment and
 standard-output access; the root desktop manifest adds the `ui` dependency and
 the native callback allowance.
+
+## License
+
+Licensed under either of:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+`SPDX-License-Identifier: MIT OR Apache-2.0`
