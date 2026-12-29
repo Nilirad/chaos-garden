@@ -15,7 +15,7 @@ The project has two front ends:
 
 Both render a Barnsley fern and a Sierpinski triangle.
 
-![Chaos Garden desktop window](docs/chaos-garden-ui.png)
+![Animated Chaos Garden desktop window showing pause, scan, step, settings, and apply interactions](docs/chaos-garden-ui.webp)
 
 ## Native window
 
@@ -190,7 +190,7 @@ frame timer stops once the walk is paused and every flash has faded.
 | `flake.nix` | Local devshell: the Blood devshell plus the UI toolchain |
 | `flake.lock` | Pinned Blood flake input and its nixpkgs pin |
 | `tools/ui.nix` | UI toolchain and `BLOOD_CC` wrapper imported by the flake |
-| `docs/chaos-garden-ui.png` | Window screenshot |
+| `docs/chaos-garden-ui.webp` | Desktop interaction recording |
 
 ## Plain output
 
@@ -285,8 +285,8 @@ blood build garden.main -o /tmp/chaos-garden
 
 The desktop tests exercise point ordering, target colors, draft and Apply state,
 Step and scan seeks, playback timing, cooling while paused, clean resets, the
-stage fit, the triangle mesh, and the headless UI controls. The window
-screenshot was captured under X11 with a software Vulkan driver.
+stage fit, the triangle mesh, and the headless UI controls. The desktop
+interaction recording was captured under X11 with a software Vulkan driver.
 
 The terminal program lives in [terminal/src/garden.blood](terminal/src/garden.blood)
 and [terminal/src/garden_ifs.blood](terminal/src/garden_ifs.blood). The native
